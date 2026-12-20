@@ -18,9 +18,31 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
+from openpi.training.idle_filter import IdleFilteredDataset
+from openpi.training.idle_filter import compute_active_indices
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+def _query_hf_dataset_fixed(self, query_indices: dict[str, list[int]]) -> dict:
+    # On a filtered dataset, honor repeated episode-end padding indices. Reading the backing
+    # table of a non-contiguous HF selection would ignore its index mapping.
+    view = getattr(self, "idle_filter_action_view", None)
+    if view is not None:
+        return {
+            key: torch.tensor(view[q_idx][key].to_pylist())
+            for key, q_idx in query_indices.items()
+            if key not in self.meta.video_keys
+        }
+    return {
+        key: torch.tensor(self.hf_dataset.select(q_idx).data[key].to_pylist())
+        for key, q_idx in query_indices.items()
+        if key not in self.meta.video_keys
+    }
+
+
+lerobot_dataset.LeRobotDataset._query_hf_dataset = _query_hf_dataset_fixed  # noqa: SLF001
 _PREDECODED_VIDEO_ARRAY_CACHE: dict[str, np.ndarray] = {}
 _MISSING_PREDECODED_VIDEO_CACHE_FILES: set[str] = set()
 
@@ -568,6 +590,37 @@ class PredecodedVideoLocalLeRobotDataset(SelectiveVideoLocalLeRobotDataset):
         return item
 
 
+def _filter_idle_starts(
+    dataset: lerobot_dataset.LeRobotDataset, data_config: _config.DataConfig
+) -> IdleFilteredDataset:
+    cfg = data_config.idle_filter
+    columns = ["episode_index"]
+    action_key = data_config.action_sequence_keys[0]
+    if cfg.precomputed_indices_path is None:
+        columns.append(action_key)
+        if cfg.state_fallback:
+            columns.append("observation.state")
+
+    # Bypass LeRobot's per-sample transform and video queries. Leave the original HF view intact.
+    table = dataset.hf_dataset.select_columns(columns).with_format("arrow")[:]
+
+    def vectors(key: str) -> np.ndarray | None:
+        if key not in columns:
+            return None
+        column = table[key].combine_chunks()
+        if hasattr(column.type, "list_size"):  # LeRobot fixed-size vectors
+            return column.flatten().to_numpy().reshape(len(column), column.type.list_size)
+        return np.asarray(column.to_pylist())
+
+    indices = compute_active_indices(
+        vectors(action_key), table["episode_index"].to_numpy(), cfg, states=vectors("observation.state")
+    )
+    dataset.idle_filter_action_view = dataset.hf_dataset.select_columns(
+        list(data_config.action_sequence_keys)
+    ).with_format("arrow")
+    return IdleFilteredDataset(dataset, indices)
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -649,6 +702,9 @@ def create_torch_dataset(
     else:
         dataset_cls = LocalLeRobotDataset if dataset_root is not None else lerobot_dataset.LeRobotDataset
         dataset = dataset_cls(data_config.repo_id, **dataset_kwargs)
+
+    if data_config.idle_filter.enabled:
+        dataset = _filter_idle_starts(dataset, data_config)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])

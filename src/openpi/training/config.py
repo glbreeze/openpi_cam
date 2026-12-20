@@ -29,6 +29,7 @@ import openpi.policies.robotwin_policy as robotwin_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
+from openpi.training.idle_filter import IdleFilterConfig
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
@@ -167,6 +168,8 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+    # Select LeRobot start rows before transforms, for both training and normalization.
+    idle_filter: IdleFilterConfig = dataclasses.field(default_factory=IdleFilterConfig)
 
 
 class GroupFactory(Protocol):
