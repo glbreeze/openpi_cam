@@ -1,4 +1,5 @@
 from collections.abc import Iterator, Sequence
+import dataclasses
 import json
 import logging
 import multiprocessing
@@ -400,6 +401,177 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def _local_roots(root: str | pathlib.Path) -> list[pathlib.Path]:
+    paths = os.fspath(root).replace(os.pathsep, ",").split(",")
+    if not all(path.strip() for path in paths):
+        raise ValueError("Expected non-empty local dataset roots")
+    return [pathlib.Path(path.strip()).expanduser() for path in paths]
+
+
+@dataclasses.dataclass(frozen=True)
+class _V3Episode:
+    start: int
+    stop: int
+    tasks: dict[int, str]
+    fps: float
+    # Each video may have a different file and time interval within the file.
+    videos: dict[str, tuple[pathlib.Path, float, float]]
+
+
+def _read_v3_frame(path: pathlib.Path, frame_index: int, fps: float) -> np.ndarray:
+    import av
+
+    # Seek to the preceding keyframe. No open containers are inherited or pickled by workers.
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        stream.thread_count = 1
+        origin = stream.start_time or 0
+        container.seek(origin + int(frame_index / fps / stream.time_base), stream=stream)
+        for frame in container.decode(stream):
+            index = round((frame.pts - origin) * stream.time_base * fps)
+            if index == frame_index:
+                return frame.to_ndarray(format="rgb24")
+            if index > frame_index:
+                break
+    raise ValueError(f"Missing video frame {frame_index} in {path}")
+
+
+class LocalLeRobotV3Dataset(torch.utils.data.Dataset):
+    """Local v3 vector and video data, concatenated in root order with unique episode IDs.
+
+    Both sample indices and Pi3X episode numbers refer to the unfiltered concatenation.
+    Task IDs and video timestamps are resolved within their original root and episode.
+    """
+
+    def __init__(
+        self,
+        root: str | pathlib.Path,
+        *,
+        action_horizon: int,
+        selected_video_keys: Sequence[str] = (),
+        prompt_from_task: bool = False,
+    ):
+        if action_horizon < 1:
+            raise ValueError("action_horizon must be positive")
+        self._offsets = np.arange(action_horizon)
+        self._prompt_from_task = prompt_from_task
+        self._episodes: list[_V3Episode] = []
+        parts = [self._load_root(path, selected_video_keys) for path in _local_roots(root)]
+        self.actions, self.states, self.task_indices, self._timestamps = (
+            np.concatenate(columns) for columns in zip(*parts, strict=True)
+        )
+        lengths = [episode.stop - episode.start for episode in self._episodes]
+        self.episode_indices = np.repeat(np.arange(len(lengths)), lengths)
+
+    def _load_root(
+        self, root: pathlib.Path, selected_video_keys: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        import pyarrow.dataset as ds
+
+        info = json.loads((root / "meta/info.json").read_text())
+        if info["codebase_version"] != "v3.0":
+            raise ValueError(f"{root}: expected LeRobot v3.0")
+        fps = float(info["fps"])
+        available = [key for key, feature in info["features"].items() if feature["dtype"] == "video"]
+        keys = selected_video_keys or available
+        if missing := set(keys) - set(available):
+            raise ValueError(f"{root}: selected_video_keys not found in dataset metadata: {sorted(missing)}")
+        video_path = info.get("video_path") or "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
+        # LeRobot stores prompts as the pandas index. Some exporters use a regular column.
+        tasks = pd.read_parquet(root / "meta/tasks.parquet")
+        task_map = dict(zip(tasks["task_index"], tasks.get("task", tasks.index), strict=True))
+
+        columns = ["episode_index", "dataset_from_index", "dataset_to_index"]
+        for key in keys:
+            columns.extend(
+                f"videos/{key}/{field}" for field in ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+            )
+        episodes = ds.dataset(root / "meta/episodes", format="parquet").to_table(columns=columns)
+        data = (
+            ds.dataset(root / "data", format="parquet")
+            .to_table(columns=["index", "episode_index", "task_index", "timestamp", "observation.state", "action"])
+            .sort_by("index")
+        )
+        if (
+            not len(data)
+            or len(data) != info.get("total_frames", len(data))
+            or not np.array_equal(data["index"].to_numpy(), np.arange(len(data)))
+        ):
+            raise ValueError(f"{root}: missing or inconsistent global indices")
+
+        offset = self._episodes[-1].stop if self._episodes else 0
+        episode_ids = data["episode_index"].to_numpy()
+        cursor = 0
+        for row in episodes.sort_by("dataset_from_index").to_pylist():
+            start, stop = row["dataset_from_index"], row["dataset_to_index"]
+            if (
+                start != cursor
+                or not start < stop <= len(data)
+                or not np.all(episode_ids[start:stop] == row["episode_index"])
+            ):
+                raise ValueError(f"{root}: inconsistent bounds for episode {row['episode_index']}")
+            videos = {}
+            for key in keys:
+                prefix = f"videos/{key}/"
+                path = video_path.format(
+                    video_key=key, chunk_index=row[prefix + "chunk_index"], file_index=row[prefix + "file_index"]
+                )
+                first, end = row[prefix + "from_timestamp"], row[prefix + "to_timestamp"]
+                if not 0 <= round(first * fps) < round(end * fps):
+                    raise ValueError(
+                        f"{root}: empty or invalid video interval for {key}, episode {row['episode_index']}"
+                    )
+                videos[key] = (root / path, first, end)
+            self._episodes.append(_V3Episode(offset + start, offset + stop, task_map, fps, videos))
+            cursor = stop
+        if cursor != len(data):
+            raise ValueError(f"{root}: episode ranges do not cover all frames")
+
+        def vectors(key: str) -> np.ndarray:
+            column = data[key].combine_chunks()
+            if column.null_count or not np.all(column.value_lengths().to_numpy() == len(column[0])):
+                raise ValueError(f"{root}: inconsistent {key} dimensions")
+            return column.flatten().to_numpy().reshape(len(data), -1)
+
+        return (
+            vectors("action"),
+            vectors("observation.state"),
+            data["task_index"].to_numpy(),
+            data["timestamp"].to_numpy(),
+        )
+
+    def __len__(self) -> int:
+        return len(self.actions)
+
+    def __getitem__(self, index: SupportsIndex) -> dict:
+        i = index.__index__()
+        episode_index = int(self.episode_indices[i])
+        if i < 0:
+            i += len(self)
+        episode = self._episodes[episode_index]
+        task_index = int(self.task_indices[i])
+        task = episode.tasks[task_index]
+        # Advanced indexing gives DeltaActions its own writable copy, even for padded chunks.
+        action_rows = np.minimum(i + self._offsets, episode.stop - 1)
+        item = {
+            "index": i,
+            "episode_index": episode_index,
+            "frame_index": i - episode.start,
+            "timestamp": float(self._timestamps[i]),
+            "task_index": task_index,
+            "task": task,
+            "observation.state": self.states[i].astype(np.float32),
+            "action": self.actions[action_rows].astype(np.float32, copy=False),
+        }
+        if self._prompt_from_task:
+            item["prompt"] = task
+        for key, (path, start, stop) in episode.videos.items():
+            frame = round((start + item["timestamp"]) * episode.fps)
+            frame = np.clip(frame, round(start * episode.fps), round(stop * episode.fps) - 1)
+            item[key] = _read_v3_frame(path, int(frame), episode.fps)
+        return item
+
+
 class LocalLeRobotDataset(lerobot_dataset.LeRobotDataset):
     """LeRobotDataset variant for local datasets with legacy parquet metadata.
 
@@ -591,9 +763,13 @@ class PredecodedVideoLocalLeRobotDataset(SelectiveVideoLocalLeRobotDataset):
 
 
 def _filter_idle_starts(
-    dataset: lerobot_dataset.LeRobotDataset, data_config: _config.DataConfig
+    dataset: lerobot_dataset.LeRobotDataset | LocalLeRobotV3Dataset, data_config: _config.DataConfig
 ) -> IdleFilteredDataset:
     cfg = data_config.idle_filter
+    if isinstance(dataset, LocalLeRobotV3Dataset):
+        indices = compute_active_indices(dataset.actions, dataset.episode_indices, cfg, states=dataset.states)
+        return IdleFilteredDataset(dataset, indices)
+
     columns = ["episode_index"]
     action_key = data_config.action_sequence_keys[0]
     if cfg.precomputed_indices_path is None:
@@ -626,10 +802,35 @@ def create_torch_dataset(
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
-    if repo_id is None:
-        raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
+    if data_config.local_dataset_root:
+        roots = _local_roots(data_config.local_dataset_root)
+        info_path = roots[0] / "meta/info.json"
+        if len(roots) > 1 or (
+            info_path.exists() and json.loads(info_path.read_text()).get("codebase_version") == "v3.0"
+        ):
+            local = LocalLeRobotV3Dataset(
+                data_config.local_dataset_root,
+                action_horizon=action_horizon,
+                selected_video_keys=data_config.selected_video_keys,
+                prompt_from_task=data_config.prompt_from_task,
+            )
+            dataset = _filter_idle_starts(local, data_config) if data_config.idle_filter.enabled else local
+            if data_config.task_indices:
+                tasks = (
+                    local.task_indices[dataset.indices]
+                    if isinstance(dataset, IdleFilteredDataset)
+                    else local.task_indices
+                )
+                rows = np.flatnonzero(np.isin(tasks, data_config.task_indices))
+                if not len(rows):
+                    raise ValueError(f"No rows matched task_indices={data_config.task_indices}")
+                return torch.utils.data.Subset(dataset, rows)
+            return dataset
+
+    if repo_id is None:
+        raise ValueError("Repo ID is not set. Cannot create dataset.")
     if is_robotwin_lerobot_v3(repo_id):
         return RobotwinLeRobotV3Dataset(
             repo_id,

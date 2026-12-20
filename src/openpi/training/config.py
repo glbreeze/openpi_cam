@@ -23,6 +23,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.openarm_policy as openarm_policy
 import openpi.policies.real_robot_policy as real_robot_policy
 import openpi.policies.robocasa_policy as robocasa_policy
 import openpi.policies.robotwin_policy as robotwin_policy
@@ -828,6 +829,73 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+OPENARM_IDLE_THRESHOLDS = ((0.5,) * 7 + (1.0,)) * 2
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotOpenArmDataConfig(DataConfigFactory):
+    """Select three of the seven Thor streams. Pi3X subdirectories use the selected camera roles."""
+
+    repo_id: str = "openarm"
+    local_dataset_root: str | None = None
+    base_camera_key: str = "observation.images.agent_5"
+    left_wrist_camera_key: str = "observation.images.wrist_left"
+    right_wrist_camera_key: str = "observation.images.wrist_right"
+    use_delta_joint_actions: bool = True
+    pi3x_targets_root: str | None = None
+    idle_filter: IdleFilterConfig = dataclasses.field(
+        default_factory=lambda: IdleFilterConfig(
+            enabled=True, window_steps=15, action_threshold=OPENARM_IDLE_THRESHOLDS
+        )
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        cameras = (self.base_camera_key, self.left_wrist_camera_key, self.right_wrist_camera_key)
+        structure = {
+            "observation/base_image": self.base_camera_key,
+            "observation/left_wrist_image": self.left_wrist_camera_key,
+            "observation/right_wrist_image": self.right_wrist_camera_key,
+            "observation/state": "observation.state",
+            "actions": "action",
+            "prompt": "prompt",
+        }
+        repack_inputs: list[_transforms.DataTransformFn] = []
+        if self.pi3x_targets_root is not None:
+            structure.update(episode_index="episode_index", frame_index="frame_index")
+            repack_inputs.append(
+                libero_policy.Pi3xLiberoTargetLoader(
+                    root=self.pi3x_targets_root,
+                    cam_to_npz_subdir=tuple(
+                        (slot, key.removeprefix("observation.images."))
+                        for slot, key in zip(("base", "left_wrist", "right_wrist"), cameras, strict=True)
+                    ),
+                )
+            )
+        data_transforms = _transforms.Group(
+            inputs=[openarm_policy.OpenArmInputs(model_type=model_config.model_type)],
+            outputs=[openarm_policy.OpenArmOutputs()],
+        )
+        if self.use_delta_joint_actions:
+            mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(mask)],
+                outputs=[_transforms.AbsoluteActions(mask)],
+            )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            local_dataset_root=self.local_dataset_root or os.getenv("OPENARM_DATASET_DIR") or os.getenv("DATASET_DIR"),
+            video_backend="pyav",
+            selected_video_keys=cameras,
+            prompt_from_task=True,
+            action_sequence_keys=("action",),
+            idle_filter=self.idle_filter,
+            repack_transforms=_transforms.Group(inputs=[_transforms.RepackTransform(structure), *repack_inputs]),
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -4569,6 +4637,20 @@ _CONFIGS = [
     *roboarena_config.get_roboarena_configs(),
     *polaris_config.get_polaris_configs(),
 ]
+
+# Share the full PyTorch training recipes, including the stage-one schedule and freeze policy.
+for _recipe in ("baseline", "cross_attn_fg_distill_stage1", "cross_attn_fg_distill_stage2"):
+    _distill = _recipe != "baseline"
+    _ur5_name = f"pi05_ur5_real_robot_pytorch_{_recipe}" + ("_hard" if _distill else "")
+    _CONFIGS.append(
+        dataclasses.replace(
+            next(cfg for cfg in _CONFIGS if cfg.name == _ur5_name),
+            name=f"pi05_openarm_real_robot_{_recipe}",
+            data=LeRobotOpenArmDataConfig(
+                pi3x_targets_root=_get_pi3x_targets_root("openarm", resolution=224) if _distill else None,
+            ),
+        )
+    )
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
