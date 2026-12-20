@@ -181,12 +181,35 @@ class Unnormalize(DataTransformFn):
         return (x + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
 
 
+def resize_intrinsic(intrinsic, source_hw: tuple[int, int], target_hw: tuple[int, int]) -> np.ndarray:
+    """Apply the same integer resize and leading padding as image_tools.resize_with_pad and Torch."""
+    h, w = source_hw
+    height, width = target_hw
+    ratio = max(w / width, h / height)
+    rh, rw = int(h / ratio), int(w / ratio)
+    pixel_transform = np.array(
+        [[rw / w, 0, (width - rw) // 2], [0, rh / h, (height - rh) // 2], [0, 0, 1]], dtype=np.float32
+    )
+    return pixel_transform @ intrinsic
+
+
 @dataclasses.dataclass(frozen=True)
 class ResizeImages(DataTransformFn):
     height: int
     width: int
 
     def __call__(self, data: DataDict) -> DataDict:
+        # Intrinsics always describe the accompanying image. A cache hit at the target
+        # resolution is a no-op here and in preprocess_observation_pytorch.
+        for image_key, field in (
+            ("base_0_rgb", "agent_intrinsic"),
+            ("left_wrist_0_rgb", "wrist_intrinsic"),
+            ("right_wrist_0_rgb", "right_wrist_intrinsic"),
+        ):
+            if image_key in data["image"] and data.get(field) is not None:
+                hw = data["image"][image_key].shape[-3:-1]
+                if hw != (self.height, self.width):
+                    data[field] = resize_intrinsic(data[field], hw, (self.height, self.width))
         data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
         return data
 

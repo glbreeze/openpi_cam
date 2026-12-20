@@ -6,6 +6,7 @@ to the config assets directory.
 """
 
 import dataclasses
+from pathlib import Path
 
 import numpy as np
 import tqdm
@@ -198,6 +199,9 @@ def main(
     data_config = config.data.create(config.assets_dirs, config.model)
     print("--------", config.assets_dirs, "-----------")
     output_path = config.assets_dirs / data_config.repo_id
+    if isinstance(config.data, _config.LeRobotOpenArmV1DataConfig):
+        assets = config.data.shared_assets(config.assets_dirs)
+        output_path = Path(assets.assets_dir) / assets.asset_id
 
     norm_stats = maybe_compute_robotwin_v3_parquet_stats(data_config, config.model, max_frames=max_frames)
     if norm_stats is not None:

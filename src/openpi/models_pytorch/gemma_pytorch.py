@@ -312,6 +312,9 @@ class CrossViewFusion(nn.Module):
         Ks: Tensor | None = None,
     ):  
         bsz, num_views, num_tokens, dim = tokens.shape
+        if mask is not None:
+            # Attention masks do not protect against NaNs already present in K/V.
+            tokens = tokens.masked_fill(~mask[..., None], 0)
 
         frame_idx = 0
         global_idx = 0
@@ -353,7 +356,8 @@ class CrossViewFusion(nn.Module):
             else:
                 raise ValueError(f"Unknown attention type: {attn_type}")
 
-        return tokens.reshape(bsz, num_views, num_tokens, dim)
+        tokens = tokens.reshape(bsz, num_views, num_tokens, dim)
+        return tokens if mask is None else tokens.masked_fill(~mask[..., None], 0)
 
     def _process_frame_attention(self, tokens, bsz, num_views, num_tokens, dim, layer_idx, pos=None, mask=None):
         if tokens.shape != (bsz * num_views, num_tokens, dim):
@@ -362,6 +366,10 @@ class CrossViewFusion(nn.Module):
             pos = pos.reshape(bsz, num_views, num_tokens, 2).reshape(bsz * num_views, num_tokens, 2)
 
         frame_mask = ~mask.reshape(bsz * num_views, num_tokens) if mask is not None else None
+        if frame_mask is not None:
+            # A padded frame has no valid keys. Avoid softmax(all -inf) even on
+            # unfused kernels. The frame is isolated here and blocked globally.
+            frame_mask = frame_mask & ~frame_mask.all(dim=-1, keepdim=True)
         return self.frame_blocks[layer_idx](tokens, pos=pos, attn_mask=frame_mask)
 
     def _process_global_attention(self, tokens, bsz, num_views, num_tokens, dim, layer_idx, pos=None, mask=None):
@@ -569,7 +577,18 @@ class PaliGemmaWithExpertModel(nn.Module):
         vision_tower = self.paligemma.model.vision_tower
         projector = self.paligemma.model.multi_modal_projector
 
-        images = images.reshape(B * V, C, H, W)
+        images = images.masked_fill(~img_masks[:, :, None, None, None], 0).reshape(B * V, C, H, W)
+
+        def stack_per_cam(cam_map: dict | None, eye_dim: int) -> torch.Tensor | None:
+            if cam_map is None:
+                return None
+            # Sanitize inactive slots *before* inverse/projection, including
+            # per-example missing views with singular or non-finite metadata.
+            identity = torch.eye(eye_dim, device=device).expand(B, -1, -1)
+            values = [cam_map[key].float() if cam_map.get(key) is not None else identity for key in cam_keys]
+            return torch.where(img_masks[:, :, None, None], torch.stack(values, dim=1), identity[:, None])
+
+        intrinsics = stack_per_cam(cam_intr, 3) if self.ray_enc_type or self.pose_enc_type == "prope" else None
 
         # -------- pre-decoder ray-embedding injection (pi3x pattern) --------
         # Compute the per-view ray embedding BEFORE SigLIP so that its
@@ -594,22 +613,12 @@ class PaliGemmaWithExpertModel(nn.Module):
                 intr_valid = torch.ones(V, dtype=torch.bool, device=device)
             elif self.ray_input_mode == "plucker":
                 # R21 Plucker-ray conditioning: per-pixel 6D world-frame Plucker coordinates (d_w, o_w x d_w)
-                K_stack = []
-                T_stack = []
-                for cam_key in cam_keys:
-                    K_per = cam_intr.get(cam_key) if cam_intr is not None else None
-                    if K_per is None:
-                        K_per = torch.eye(3, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
-                    K_stack.append(K_per)
-                    T_per = cam_pos.get(cam_key) if cam_pos is not None else None
-                    if T_per is None:
-                        T_per = torch.eye(4, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
-                    T_stack.append(T_per)
-                cam_intr_stacked = torch.stack(K_stack, dim=1)  # (B, V, 3, 3)
-                cam_pose_stacked = torch.stack(T_stack, dim=1).float()  # (B, V, 4, 4) T_cam_to_base
+                cam_pose_stacked = stack_per_cam(cam_pos, 4)
+                if cam_pose_stacked is None:
+                    cam_pose_stacked = torch.eye(4, device=device).expand(B, V, -1, -1)
                 pix = torch.from_numpy(get_pixel(H, W).T.reshape(H, W, 3)).to(device=device, dtype=torch.float32)
                 pix = pix[None].expand(B, -1, -1, -1)  # (B, H, W, 3)
-                K_inv = torch.linalg.inv(cam_intr_stacked.float())
+                K_inv = torch.linalg.inv(intrinsics.float())
                 d_cam = torch.einsum("bvij, bhwj -> bvhwi", K_inv, pix)  # (B, V, H, W, 3)
                 d_cam = d_cam / torch.linalg.norm(d_cam, dim=-1, keepdim=True).clamp(min=1e-6)
                 R_c2w = cam_pose_stacked[..., :3, :3]  # (B, V, 3, 3)
@@ -625,17 +634,9 @@ class PaliGemmaWithExpertModel(nn.Module):
                     device=device,
                 )
             else:
-                # (B, V, 3, 3) intrinsic stack with identity fallback for missing Ks.
-                K_stack = []
-                for cam_key in cam_keys:
-                    K_per = cam_intr.get(cam_key)
-                    if K_per is None:
-                        K_per = torch.eye(3, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
-                    K_stack.append(K_per)
-                cam_intr_stacked = torch.stack(K_stack, dim=1)
                 pix = torch.from_numpy(get_pixel(H, W).T.reshape(H, W, 3)).to(device=device, dtype=ray_dtype)
                 pix = pix[None].expand(B, -1, -1, -1)  # (B, H, W, 3)
-                K_inv = torch.linalg.inv(cam_intr_stacked.float()).to(ray_dtype)  # fp32 invert for stability
+                K_inv = torch.linalg.inv(intrinsics.float()).to(ray_dtype)  # fp32 invert for stability
                 rays = torch.einsum("bvij, bhwj -> bvhwi", K_inv, pix)[..., :2]  # (B, V, H, W, 2)
                 intr_valid = torch.tensor(
                     [cam_intr.get(cam_key) is not None for cam_key in cam_keys],
@@ -652,7 +653,7 @@ class PaliGemmaWithExpertModel(nn.Module):
             # missing-intrinsic views).
             N_ray, D_ray = ray_emb_bv.shape[1], ray_emb_bv.shape[2]
             ray_emb_bv = ray_emb_bv.reshape(B, V, N_ray, D_ray)
-            ray_emb_bv = ray_emb_bv * intr_valid[None, :, None, None].to(ray_emb_bv.dtype)
+            ray_emb_bv = ray_emb_bv.masked_fill(~(img_masks & intr_valid)[:, :, None, None], 0)
             pending_ray_emb = ray_emb_bv.reshape(B * V, N_ray, D_ray)
 
         emb_module = vision_tower.vision_model.embeddings
@@ -677,19 +678,6 @@ class PaliGemmaWithExpertModel(nn.Module):
 
         def compute_rel_pose(agent_T, wrist_T):
             return torch.linalg.inv(agent_T) @ wrist_T  # (B,4,4)
-
-        def stack_per_cam(cam_map: dict | None, eye_dim: int) -> torch.Tensor | None:
-            """Stack a {cam_key: (B, D, D) | None} dict to (B, V, D, D) along cam_keys,
-            filling missing entries with identity. Returns None if cam_map is None."""
-            if cam_map is None:
-                return None
-            out = []
-            for cam_key in cam_keys:
-                T = cam_map.get(cam_key)
-                if T is None:
-                    T = torch.eye(eye_dim, device=device, dtype=tokens.dtype)[None].expand(B, -1, -1)
-                out.append(T)
-            return torch.stack(out, dim=1)
 
         # -------- ray direction embedding (from intrinsics) --------
         # Relocated: the ray embedding is now injected BEFORE the SigLIP
@@ -749,7 +737,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                     pos_special = torch.zeros(B * V, num_special, 2, device=tokens.device, dtype=pos.dtype)
                     pos = torch.cat([pos_special, pos], dim=1)
 
-            # Pass PRoPE args when pose_enc_type == "prope" (extrinsics only)
+            # Pass PRoPE args when pose_enc_type == "prope"
             prope_kwargs = {}
             if self.pose_enc_type == "prope":
                 patch_size = vision_tower.config.patch_size
@@ -759,7 +747,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                     image_w=W,
                     patch_h=H // patch_size,
                     patch_w=W // patch_size,
-                    Ks=stack_per_cam(cam_intr, 3),
+                    Ks=intrinsics,
                 )
 
             tokens = self.cross_view_fusion(tokens, mask=masks, pos=pos, **prope_kwargs)

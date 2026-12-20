@@ -748,6 +748,12 @@ class PI0Pytorch(nn.Module):
         aux_gt_loss = torch.zeros((), dtype=loss.dtype, device=loss.device)
         aux_pi3x_loss = torch.zeros((), dtype=loss.dtype, device=loss.device)
 
+        # PointHead processes each view independently. Skip the expensive 224²
+        # decoder for trailing padding when only the first two views are supervised.
+        if self.aux_point_head is not None:
+            targets = (observation.point_target_xy, observation.pi3x_target_xy)
+            views = max((t.shape[1] for t in targets if t is not None), default=fused_tokens.shape[1])
+            fused_tokens = fused_tokens[:, :views]
         aux_pred = self.auxiliary_head(fused_tokens)
         if "point" in aux_pred:
             xy_pred, z_pred = aux_pred["point"]  # (B, V, P, 2), (B, V, P, 1)

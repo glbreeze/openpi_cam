@@ -132,6 +132,10 @@ class DataConfig:
     # Optional subset of LeRobot video keys to decode per sample. This keeps
     # real-robot training from decoding camera streams that the config does not use.
     selected_video_keys: Sequence[str] = ()
+    # Local v3 multi-camera sampling and OpenCV camera-to-base calibration.
+    agent_camera_keys: tuple[str, ...] = ()
+    wrist_camera_key: str = "observation.images.wrist_right"
+    calibration_path: str | None = None
     # Optional root for a predecoded array-backed video cache. When present, the
     # local LeRobot loader reads `.npy` frames instead of seeking source mp4s.
     predecoded_video_cache_root: str | None = None
@@ -900,6 +904,90 @@ class LeRobotOpenArmDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotOpenArmV1DataConfig(DataConfigFactory):
+    """Sample one AgentView and pair it with the physical right wrist."""
+
+    repo_id: str = "openarm"
+    train_agent_cameras: tuple[str, ...] = (
+        "observation.images.agent",
+        "observation.images.agent_3",
+        "observation.images.agent_5",
+    )
+    wrist_camera_key: str = "observation.images.wrist_right"
+    local_dataset_root: str | None = None
+    predecoded_video_cache_root: str | None = None
+    calibration_path: str | None = None
+    active_indices_path: str | None = None
+    use_delta_joint_actions: bool = True
+    use_pi3x: bool = False
+    pi3x_targets_root: str | None = None
+
+    def shared_assets(self, assets_dirs: pathlib.Path) -> AssetsConfig:
+        return AssetsConfig(
+            assets_dir=self.assets.assets_dir
+            or os.getenv("OPENARM_ASSETS_DIR")
+            or str(assets_dirs.parent / "pi05_openarm_v1_baseline"),
+            asset_id=self.assets.asset_id or os.getenv("OPENARM_ASSET_ID") or self.repo_id,
+        )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        agents = self.train_agent_cameras
+        if override_keys := os.getenv("OPENARM_TRAIN_AGENT_CAMERAS"):
+            agents = tuple(
+                "observation.images." + role.removeprefix("observation.images.")
+                for role in override_keys.replace(",", " ").split()
+            )
+        if not agents:
+            raise ValueError("OpenArm v1 requires at least one AgentView")
+        root = self.local_dataset_root or os.getenv("OPENARM_DATASET_DIR") or os.getenv("DATASET_DIR")
+        calibration = self.calibration_path or os.getenv("OPENARM_CALIBRATION_PATH")
+        if root and not calibration:
+            default = pathlib.Path(root).expanduser() / "meta/calibration.npz"
+            if self.use_pi3x or default.is_file():
+                calibration = str(default)
+        repack: list[_transforms.DataTransformFn] = [openarm_policy.OpenArmV1Repack(self.wrist_camera_key)]
+        if self.use_pi3x:
+            repack.append(
+                openarm_policy.OpenArmPi3xMmapTargetLoader(
+                    root=self.pi3x_targets_root or os.getenv("OPENARM_PI3X_CACHE_DIR"),
+                    wrist_role=self.wrist_camera_key.split(".")[-1],
+                )
+            )
+        transforms = _transforms.Group(
+            inputs=[openarm_policy.OpenArmV1Inputs(model_type=model_config.model_type)],
+            outputs=[openarm_policy.OpenArmV1Outputs()],
+        )
+        if self.use_delta_joint_actions:
+            mask = _transforms.make_bool_mask(7, -1, 7, -1)
+            transforms = transforms.push(
+                inputs=[_transforms.DeltaActions(mask)], outputs=[_transforms.AbsoluteActions(mask)]
+            )
+        factory = dataclasses.replace(self, assets=self.shared_assets(assets_dirs))
+        return dataclasses.replace(
+            factory.create_base_config(assets_dirs, model_config),
+            local_dataset_root=root,
+            selected_video_keys=(*agents, self.wrist_camera_key),
+            agent_camera_keys=agents,
+            wrist_camera_key=self.wrist_camera_key,
+            video_backend="pyav",
+            predecoded_video_cache_root=self.predecoded_video_cache_root or os.getenv("OPENARM_RGB_CACHE_DIR"),
+            calibration_path=calibration,
+            prompt_from_task=True,
+            action_sequence_keys=("action",),
+            idle_filter=IdleFilterConfig(
+                enabled=True,
+                window_steps=15,
+                action_threshold=OPENARM_IDLE_THRESHOLDS,
+                precomputed_indices_path=self.active_indices_path or os.getenv("OPENARM_ACTIVE_INDICES_PATH"),
+            ),
+            repack_transforms=_transforms.Group(inputs=repack),
+            data_transforms=transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class LeRobotRealRobotUR5DataConfig(DataConfigFactory):
     # Absolute UR5 joint targets should be converted to deltas while keeping the
     # gripper absolute.
@@ -1193,8 +1281,56 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
+def _openarm_v1(recipe: Literal["baseline", "g3vla", "noprope"], stage: int | None = None) -> TrainConfig:
+    distill = recipe != "baseline"
+    stage_one = stage == 1
+    steps = 5_000 if stage_one else 30_000
+    weights = os.getenv("OPENPI_PI05_BASE_DIR") or str(LOCAL_GEO_ROOT / "pi05_base")
+    if stage == 2:
+        weights = os.getenv("OPENARM_STAGE1_WEIGHT_PATH") or weights
+    model = pi0_config.Pi0Config(pi05=True, discrete_state_input=True)
+    if distill:
+        model = dataclasses.replace(
+            model,
+            pose_enc_type="prope" if recipe == "g3vla" else "null",
+            ray_enc_type=True,
+            ray_input_mode="camera",
+            # Crop/rotation would misalign the pixel-wise teacher targets.
+            disable_geometric_augs=True,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="standard", aa_order="fg", prope_layer_idx=(0,)),
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                output_resolution=224,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                loss_weight=1.0 if stage_one else 0.05,
+            ),
+            action_loss_weight=0.1 if stage_one else 1.0,
+        )
+    return TrainConfig(
+        name=f"pi05_openarm_v1_{recipe}" + (f"_stage{stage}" if stage else ""),
+        model=model,
+        data=LeRobotOpenArmV1DataConfig(use_pi3x=distill),
+        pytorch_weight_path=weights,
+        trainable_prefixes=("cross_view_fusion", "ray_embed", "aux_point_head") if stage_one else (),
+        batch_size=8,
+        num_train_steps=steps,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500 if stage_one else 1000, peak_lr=2.5e-5, decay_steps=steps, decay_lr=2.5e-6
+        ),
+        ema_decay=0.99,
+        save_interval=2500,
+        keep_period=5000,
+    )
+
+
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
+    _openarm_v1("baseline"),
+    _openarm_v1("g3vla", 1),
+    _openarm_v1("g3vla", 2),
+    _openarm_v1("noprope", 1),
+    _openarm_v1("noprope", 2),
     #
     # Inference Aloha configs.
     #

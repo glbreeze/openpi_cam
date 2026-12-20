@@ -189,6 +189,9 @@ def test_filter_without_decoding(roots, monkeypatch, tmp_path):
         keep = IdleFilterConfig(enabled=True, precomputed_indices_path=str(path))
         precomputed = data_loader.create_torch_dataset(dataclasses.replace(cfg, idle_filter=keep), 4, None)
         np.testing.assert_array_equal(precomputed.indices, [19, 20, 42])
+        path.write_text(json.dumps({"total_frames": 44, "active_indices": [19]}))
+        split = data_loader.create_torch_dataset(dataclasses.replace(cfg, idle_filter=keep), 4, None)
+        np.testing.assert_array_equal(split.indices, [19])
     np.testing.assert_allclose(dataset[16]["action"][:, 0], [2.17, 2.18, 2.19, 2.19])
     np.testing.assert_allclose(precomputed[0]["action"][:, 0], [2.19] * 4)
     assert precomputed[1]["prompt"] == "pick 1"

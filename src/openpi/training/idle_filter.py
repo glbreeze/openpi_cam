@@ -83,6 +83,11 @@ def _load_indices(path: str, size: int) -> np.ndarray:
     return mask
 
 
+def load_precomputed_indices(path: str, size: int) -> np.ndarray:
+    """Load an exact global split, including any deliberately omitted episodes."""
+    return np.flatnonzero(_load_indices(path, size)).astype(np.int64, copy=False)
+
+
 def compute_active_indices(
     actions: np.ndarray | None,
     episode_indices: np.ndarray,

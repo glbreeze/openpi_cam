@@ -5,6 +5,7 @@ import logging
 import multiprocessing
 import os
 import pathlib
+import random
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
@@ -17,10 +18,12 @@ import pandas as pd
 import torch
 
 import openpi.models.model as _model
+from openpi.shared import openarm_cache
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 from openpi.training.idle_filter import IdleFilteredDataset
 from openpi.training.idle_filter import compute_active_indices
+from openpi.training.idle_filter import load_precomputed_indices
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -320,6 +323,12 @@ class DataLoader(Protocol[T_co]):
         """Get the data config for this data loader."""
         raise NotImplementedError("Subclasses of DataLoader should implement data_config.")
 
+    def __len__(self) -> int:
+        """Number of batches in one epoch."""
+        ...
+
+    def set_epoch(self, epoch: int) -> None: ...
+
     def __iter__(self) -> Iterator[T_co]:
         raise NotImplementedError("Subclasses of DataLoader should implement __iter__.")
 
@@ -449,6 +458,10 @@ class LocalLeRobotV3Dataset(torch.utils.data.Dataset):
         *,
         action_horizon: int,
         selected_video_keys: Sequence[str] = (),
+        agent_camera_keys: tuple[str, ...] = (),
+        wrist_camera_key: str = "observation.images.wrist_right",
+        predecoded_video_cache_root: str | pathlib.Path | None = None,
+        calibration_path: str | pathlib.Path | None = None,
         prompt_from_task: bool = False,
     ):
         if action_horizon < 1:
@@ -456,12 +469,92 @@ class LocalLeRobotV3Dataset(torch.utils.data.Dataset):
         self._offsets = np.arange(action_horizon)
         self._prompt_from_task = prompt_from_task
         self._episodes: list[_V3Episode] = []
-        parts = [self._load_root(path, selected_video_keys) for path in _local_roots(root)]
+        self._agents = agent_camera_keys
+        self._wrist = wrist_camera_key
+        if self._agents:
+            if len(set(self._agents)) != len(self._agents) or self._wrist in self._agents:
+                raise ValueError("Expected distinct AgentView and wrist camera keys")
+            other_keys = tuple(
+                key for key in selected_video_keys or (self._wrist,)
+                if key not in self._agents and key.split(".")[-1].split("_")[0] != "agent"
+            )
+            selected_video_keys = (*self._agents, *other_keys)
+        roots = _local_roots(root)
+        parts = [self._load_root(path, selected_video_keys) for path in roots]
         self.actions, self.states, self.task_indices, self._timestamps = (
             np.concatenate(columns) for columns in zip(*parts, strict=True)
         )
         lengths = [episode.stop - episode.start for episode in self._episodes]
         self.episode_indices = np.repeat(np.arange(len(lengths)), lengths)
+        self._rgb = openarm_cache.FrameCache(predecoded_video_cache_root) if predecoded_video_cache_root else None
+        # Fix the RGB/K convention for the lifetime of the dataset, including spawned workers.
+        self._cached = {
+            key
+            for key in self._episodes[0].videos
+            if self._rgb and (self._rgb.root / f"{key.split('.')[-1]}.npy").is_file()
+        }
+        self._calibration = {}
+        if self._agents:
+            path = (
+                pathlib.Path(calibration_path).expanduser() if calibration_path else roots[0] / "meta/calibration.npz"
+            )
+            if calibration_path or path.is_file():
+                if len(roots) > 1 and not calibration_path:
+                    raise ValueError("Provide one concatenated calibration_path for multiple OpenArm roots")
+                self._load_calibration(path, roots[0])
+
+    def _load_calibration(self, path: pathlib.Path, root: pathlib.Path):
+        features = json.loads((root / "meta/info.json").read_text())["features"]
+        with np.load(path, allow_pickle=False) as archive:
+            for key in (*self._agents, self._wrist):
+                if key not in self._episodes[0].videos:
+                    continue
+                role = key.split(".")[-1]
+                intrinsic = openarm_cache.intrinsics(
+                    archive,
+                    role,
+                    len(self._episodes),
+                    source_hw=openarm_cache.video_hw(features[key]),
+                    cached=key in self._cached,
+                )
+                poses = np.asarray(archive[f"T_{role}"], dtype=np.float32)
+                count = len(self) if key == self._wrist else len(self._episodes)
+                if poses.shape != (count, 4, 4) or not np.isfinite(poses).all():
+                    raise ValueError(f"Expected finite T_{role} with shape [{count},4,4] in {path}")
+                self._calibration[key] = intrinsic, poses
+
+    def _frame_indices(self, episode: _V3Episode, key: str, timestamp):
+        _, start, stop = episode.videos[key]
+        return np.clip(
+            np.rint((start + timestamp) * episode.fps), round(start * episode.fps), round(stop * episode.fps) - 1
+        )
+
+    def iter_video_frames(self, key: str) -> Iterator[tuple[int, np.ndarray]]:
+        """Decode each shared MP4 once, in presentation order, yielding its global parquet rows."""
+        import av
+
+        files = {}
+        for episode in self._episodes:
+            path, start, _ = episode.videos[key]
+            files.setdefault(path, []).append((start, episode))
+        for path, intervals in files.items():
+            with av.open(str(path)) as container:
+                stream = container.streams.video[0]
+                origin = stream.start_time or 0
+                frames = iter(container.decode(stream))
+                for _, episode in sorted(intervals, key=lambda pair: pair[0]):
+                    timestamps = self._timestamps[episode.start : episode.stop].astype(np.float64)
+                    indices = self._frame_indices(episode, key, timestamps)
+                    for row, target in enumerate(indices, episode.start):
+                        for frame in frames:
+                            index = round((frame.pts - origin) * stream.time_base * episode.fps)
+                            if index >= target:
+                                break
+                        else:
+                            raise ValueError(f"Truncated video {path} at row {row}")
+                        if index != target:
+                            raise ValueError(f"Missing or repeated frame {target} in {path} at row {row}")
+                        yield row, frame.to_ndarray(format="rgb24")
 
     def _load_root(
         self, root: pathlib.Path, selected_video_keys: Sequence[str]
@@ -565,10 +658,27 @@ class LocalLeRobotV3Dataset(torch.utils.data.Dataset):
         }
         if self._prompt_from_task:
             item["prompt"] = task
-        for key, (path, start, stop) in episode.videos.items():
-            frame = round((start + item["timestamp"]) * episode.fps)
-            frame = np.clip(frame, round(start * episode.fps), round(stop * episode.fps) - 1)
-            item[key] = _read_v3_frame(path, int(frame), episode.fps)
+        # DataLoader seeds Python random independently in each worker.
+        selected = None
+        if self._agents:
+            selected = self._agents[0] if len(self._agents) == 1 else random.choice(self._agents)
+            item["agent_cam_name"] = selected.split(".")[-1]
+            item["total_frames"] = len(self)
+        for key, (path, _, _) in episode.videos.items():
+            if key in self._agents and key != selected:
+                continue
+            output = "observation.images.agent_selected" if key == selected else key
+            if key in self._cached:
+                frames = self._rgb.open(key.split(".")[-1], 3, np.uint8, length=len(self))
+                item[output] = np.array(frames[i], copy=True)
+            else:
+                frame = self._frame_indices(episode, key, item["timestamp"])
+                item[output] = _read_v3_frame(path, int(frame), episode.fps)
+            if key in self._calibration:
+                intrinsic, poses = self._calibration[key]
+                camera = "agent" if key == selected else "wrist"
+                item[f"{camera}_intrinsic"] = intrinsic[episode_index].copy()
+                item[f"{camera}_extrinsic"] = poses[episode_index if key == selected else i].copy()
         return item
 
 
@@ -767,6 +877,9 @@ def _filter_idle_starts(
 ) -> IdleFilteredDataset:
     cfg = data_config.idle_filter
     if isinstance(dataset, LocalLeRobotV3Dataset):
+        # Restoring a first row for every empty episode would leak held-out episodes.
+        if cfg.precomputed_indices_path is not None:
+            return IdleFilteredDataset(dataset, load_precomputed_indices(cfg.precomputed_indices_path, len(dataset)))
         indices = compute_active_indices(dataset.actions, dataset.episode_indices, cfg, states=dataset.states)
         return IdleFilteredDataset(dataset, indices)
 
@@ -814,6 +927,10 @@ def create_torch_dataset(
                 data_config.local_dataset_root,
                 action_horizon=action_horizon,
                 selected_video_keys=data_config.selected_video_keys,
+                agent_camera_keys=data_config.agent_camera_keys,
+                wrist_camera_key=data_config.wrist_camera_key,
+                predecoded_video_cache_root=data_config.predecoded_video_cache_root,
+                calibration_path=data_config.calibration_path,
                 prompt_from_task=data_config.prompt_from_task,
             )
             dataset = _filter_idle_starts(local, data_config) if data_config.idle_filter.enabled else local
@@ -829,6 +946,8 @@ def create_torch_dataset(
                 return torch.utils.data.Subset(dataset, rows)
             return dataset
 
+    if data_config.agent_camera_keys:
+        raise ValueError("OpenArm camera sampling requires a local LeRobot v3.0 root (OPENARM_DATASET_DIR)")
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if is_robotwin_lerobot_v3(repo_id):
@@ -1187,13 +1306,16 @@ class TorchDataLoader:
                 jax.sharding.PartitionSpec("B"),
             )
         self._num_batches = num_batches
+        self._epoch = 0
 
         mp_context = None
         if num_workers > 0:
             mp_context = multiprocessing.get_context("spawn")
 
         generator = torch.Generator()
-        generator.manual_seed(seed)
+        # DDP ranks share the sampler seed, but need independent camera draws.
+        rank = torch.distributed.get_rank() if framework == "pytorch" and torch.distributed.is_initialized() else 0
+        generator.manual_seed(seed + rank)
         prefetch_factor = int(os.environ.get("OPENPI_DATALOADER_PREFETCH_FACTOR", "4")) if num_workers > 0 else None
         self._data_loader = torch.utils.data.DataLoader(
             typing.cast(torch.utils.data.Dataset, dataset),
@@ -1215,23 +1337,29 @@ class TorchDataLoader:
     def torch_loader(self) -> torch.utils.data.DataLoader:
         return self._data_loader
 
+    def __len__(self):
+        """Microbatches per complete sampler epoch, even for an infinite stream."""
+        return len(self._data_loader)
+
+    def set_epoch(self, epoch: int):
+        self._epoch = epoch
+        if hasattr(self._data_loader.sampler, "set_epoch"):
+            self._data_loader.sampler.set_epoch(epoch)
+
     def __iter__(self):
         num_items = 0
-        while True:
-            data_iter = iter(self._data_loader)
-            while True:
-                if self._num_batches is not None and num_items >= self._num_batches:
-                    return
-                try:
-                    batch = next(data_iter)
-                except StopIteration:
-                    break  # We've exhausted the dataset. Create a new iterator and start over.
+        if not len(self):
+            raise ValueError("Sampler has fewer samples than the local batch size")
+        while self._num_batches is None or num_items < self._num_batches:
+            for batch in self._data_loader:
                 num_items += 1
-                # For JAX, convert to sharded arrays; for PyTorch, return torch tensors
                 if self._sharding is not None:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
                     yield jax.tree.map(torch.as_tensor, batch)
+                if self._num_batches is not None and num_items >= self._num_batches:
+                    return
+            self.set_epoch(self._epoch + 1)
 
 
 def _collate_fn(items):
@@ -1300,6 +1428,15 @@ class DataLoaderImpl(DataLoader):
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
+
+    def __len__(self):
+        if isinstance(self._data_loader, RLDSDataLoader):
+            raise TypeError("Streaming RLDS data has no sampler epoch")
+        return len(self._data_loader)
+
+    def set_epoch(self, epoch: int):
+        if hasattr(self._data_loader, "set_epoch"):
+            self._data_loader.set_epoch(epoch)
 
     def __iter__(self):
         for batch in self._data_loader:

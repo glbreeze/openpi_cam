@@ -29,6 +29,7 @@ import gc
 import logging
 import os
 import platform
+import random
 import shutil
 import time
 
@@ -134,6 +135,7 @@ def cleanup_ddp():
 def set_seed(seed: int, local_rank: int):
     torch.manual_seed(seed + local_rank)
     np.random.seed(seed + local_rank)
+    random.seed(seed + local_rank)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed + local_rank)
 
@@ -708,15 +710,6 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
-    if use_ddp:
-        model = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[device.index] if device.type == "cuda" else None,
-            find_unused_parameters=True,  # Disable for memory efficiency
-            gradient_as_bucket_view=True,  # Enable for memory efficiency
-            static_graph=world_size >= 8,  # Enable for 8+ GPUs
-        )
-
     # Load weights from weight_loader if specified (for fine-tuning)
     if config.pytorch_weight_path is not None:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
@@ -724,7 +717,7 @@ def train_loop(config: _config.TrainConfig):
         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
 
         missing, unexpected = safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model),
+            model,
             model_path,
             strict=False,  # ----- change to non strict load ------
         )
@@ -746,6 +739,16 @@ def train_loop(config: _config.TrainConfig):
         if unexpected:
             logging.warning(f"--- model loading ---- Unexpected keys in checkpoint: {unexpected}")
     apply_trainable_prefixes(model, config_prefixes=getattr(config, "trainable_prefixes", ()))
+
+    # Freeze stage-one parameters before DDP builds its gradient buckets.
+    if use_ddp:
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            find_unused_parameters=True,
+            gradient_as_bucket_view=True,  # Enable for memory efficiency
+            static_graph=world_size >= 8,  # Enable for 8+ GPUs
+        )
 
     # Optimizer + learning rate schedule from config
     warmup_steps = config.lr_schedule.warmup_steps
@@ -820,7 +823,7 @@ def train_loop(config: _config.TrainConfig):
     while global_step < config.num_train_steps:
         # Set epoch for distributed training
         if use_ddp and hasattr(loader, "set_epoch"):
-            loader.set_epoch(global_step // len(loader))
+            loader.set_epoch(global_step * gradient_accumulation_steps // len(loader))
 
         for observation, actions in loader:
             # Check if we've reached the target number of steps
