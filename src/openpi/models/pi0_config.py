@@ -7,14 +7,15 @@ import jax.numpy as jnp
 from typing_extensions import override
 
 from openpi.models import model as _model
+from openpi.models.cross_view_config import CrossViewFusionConfig
+from openpi.models.point_head_config import AuxPointHeadConfig
 import openpi.models.gemma as _gemma
 from openpi.shared import array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
-from openpi.models.cross_view_config import CrossViewFusionConfig
 
 if TYPE_CHECKING:
     from openpi.models.pi0 import Pi0
-    
+
 
 @dataclasses.dataclass(frozen=True)
 class Pi0Config(_model.BaseModelConfig):
@@ -23,8 +24,34 @@ class Pi0Config(_model.BaseModelConfig):
     action_expert_variant: _gemma.Variant = "gemma_300m"
 
     # ------ NEW CONFIGS ------
-    cross_view: CrossViewFusionConfig = CrossViewFusionConfig()
-    pose_enc_type: str = "null"  # "null" | "relative_pose" | "absolute_pose"
+    cross_view: CrossViewFusionConfig = dataclasses.field(default_factory=CrossViewFusionConfig)
+    aux_point_head: AuxPointHeadConfig = dataclasses.field(default_factory=AuxPointHeadConfig)
+    pose_enc_type: str = "null"  # "null" | "relative_pose" | "absolute_pose" | "prope"
+    ray_enc_type: bool = False
+    # Input presented to the ray-projection module. ``camera`` uses K^{-1}p as
+    # in G3VLA; ``fixed_2d`` uses only a deterministic normalized image grid and
+    # therefore carries no camera-calibration information. The latter is used
+    # by the parameter-matched no-geometry control.
+    ray_input_mode: str = "camera"  # "camera" | "fixed_2d" | "plucker"
+    view_enc_type: bool = False
+    # If True, skip random crop + random rotation in the PyTorch train-time image
+    # preprocessing (ColorJitter still runs). Intended for camera-aware runs where
+    # the zero-init ray_embed / PRoPE modules should learn clean geometric
+    # correspondences without per-step K jitter. JAX path currently ignores this.
+    disable_geometric_augs: bool = False
+    # Multiplier on the action MSE loss term. Used to implement loss-weight
+    # curricula: e.g. Stage 1 of the two-stage Pi3X distillation recipe sets this
+    # to 0.1 so the auxiliary distillation loss dominates while the action heads
+    # warm up. Stage 2 sets it back to 1.0.
+    action_loss_weight: float = 1.0
+    # Optional path to a .pt file produced by `scripts/dump_pi3x_ray_embed.py`
+    # containing Pi3X's pretrained `ray_embed.proj.{weight, bias}`. When set, the
+    # `ray_embed` Conv2d's first 1024 output channels are filled from Pi3X (scaled
+    # by `ray_embed_pi3x_init_scale`); the remaining 128 channels stay at zero.
+    # Pi0Pytorch raises if the file is missing -- silent fallback to zero-init
+    # would hide config errors.
+    ray_embed_pi3x_init_path: str | None = None
+    ray_embed_pi3x_init_scale: float = 1.0
 
     # Set the model specific defaults.
     action_dim: int = 32

@@ -1,20 +1,148 @@
-from typing import Literal, Callable, List, Any, Tuple, Dict
-from openpi.models.cross_view_config import CrossViewFusionConfig
+from typing import Literal
 
 import pytest
 import torch
-from torch import nn, Tensor
-from torch.utils.checkpoint import checkpoint
+from torch import Tensor
+from torch import nn
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
-from openpi.models_pytorch.layers.attn import Attention
-from openpi.models_pytorch.layers.mlp import Mlp
-from openpi.models_pytorch.layers.rope import RotaryPositionEmbedding2D, PositionGetter
+from openpi.models.cross_view_config import CrossViewFusionConfig
+from openpi.models_pytorch.layers.block import Block
 from openpi.models_pytorch.layers.layer_scale import LayerScale
+from openpi.models_pytorch.layers.mlp import Mlp
+from openpi.models_pytorch.layers.prope import prepare_apply_fns as _prope_prepare_apply_fns
+from openpi.models_pytorch.layers.rope import PositionGetter
+from openpi.models_pytorch.layers.rope import RotaryPositionEmbedding2D
+from openpi.models_pytorch.utils import get_pixel
 
-class Block(nn.Module):
+
+class PatchEmbed(nn.Module):
+    """2D image to patch embedding: (B, C, H, W) -> (B, N, D).
+
+    Cleaned-up port of pi3's DINOv2 PatchEmbed.
+    """
+
+    def __init__(
+        self,
+        patch_size: int | tuple[int, int] = 14,
+        in_chans: int = 3,
+        embed_dim: int = 768,
+        norm_layer: type[nn.Module] | None = None,
+    ):
+        super().__init__()
+        self.patch_size = (patch_size, patch_size) if isinstance(patch_size, int) else patch_size
+        self.in_chans = in_chans
+        self.embed_dim = embed_dim
+
+        self.proj = nn.Conv2d(in_chans, embed_dim, kernel_size=self.patch_size, stride=self.patch_size)
+        self.norm = norm_layer(embed_dim) if norm_layer else nn.Identity()
+
+    def forward(self, x: Tensor) -> Tensor:
+        _, _, H, W = x.shape
+        pH, pW = self.patch_size
+        assert H % pH == 0, f"Input height {H} is not a multiple of patch height {pH}"
+        assert W % pW == 0, f"Input width {W} is not a multiple of patch width {pW}"
+
+        x = self.proj(x)  # (B, D, Hp, Wp)
+        x = x.flatten(2).transpose(1, 2)  # (B, N, D)
+        x = self.norm(x)
+        return x
+
+
+def se3_inverse(T: Tensor) -> Tensor:
+    """Compute the inverse of a batch of SE(3) matrices exploiting R orthogonality."""
+    R = T[..., :3, :3]
+    t = T[..., :3, 3:]
+    R_inv = R.transpose(-2, -1)
+    t_inv = -torch.matmul(R_inv, t)
+    T_inv = torch.zeros_like(T)
+    T_inv[..., :3, :3] = R_inv
+    T_inv[..., :3, 3:] = t_inv
+    T_inv[..., 3, 3] = 1.0
+    return T_inv
+
+
+class PRoPEAttention(nn.Module):
+    """Self-attention with PRoPE-style Q/K/V transforms driven by camera extrinsics+intrinsics.
+
+    Mirrors pi3's PRopeFlashAttention (AttentionRope subclass).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 8,
+        qkv_bias: bool = False,
+        proj_bias: bool = True,
+        qk_norm: bool = False,
+        norm_layer: type[nn.Module] = nn.LayerNorm,
+        freq_base: float = 100.0,
+    ):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.freq_base = freq_base
+
+        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.q_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
+        self.k_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
+        self.proj = nn.Linear(dim, dim, bias=proj_bias)
+
+    def forward(
+        self,
+        x: Tensor,
+        extrinsics: Tensor,
+        image_h: int,
+        image_w: int,
+        patch_h: int,
+        patch_w: int,
+        Ks: Tensor | None = None,
+        attn_mask: Tensor | None = None,
+    ) -> Tensor:
+        B, N, C = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).transpose(1, 3)
+        q, k, v = [qkv[:, :, i] for i in range(3)]
+        q = self.q_norm(q).to(v.dtype)
+        k = self.k_norm(k).to(v.dtype)
+
+        apply_q, apply_kv, apply_o = _prope_prepare_apply_fns(
+            head_dim=self.head_dim,
+            viewmats=extrinsics,
+            Ks=Ks,
+            patches_x=patch_w,
+            patches_y=patch_h,
+            image_width=image_w,
+            image_height=image_h,
+            freq_base=self.freq_base,
+        )
+        q = apply_q(q)
+        k = apply_kv(k)
+        v = apply_kv(v)
+
+        # Match the convention used by `openpi.models_pytorch.layers.attn.Attention`:
+        # caller passes a boolean per-key "blocked" mask of shape (B, S) where
+        # True means the key should NOT be attended to. sdpa expects a boolean
+        # "allowed" mask broadcastable to attention weights (B, H, L, S), so we
+        # invert and broadcast here.
+        allowed_mask = None
+        if attn_mask is not None:
+            allowed_mask = (~attn_mask)[:, None, None, :]
+
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=allowed_mask)
+        out = apply_o(out)
+        out = out.transpose(1, 2).reshape(B, N, C)
+        return self.proj(out)
+
+
+class PoseInjectBlock(nn.Module):
+    """Transformer block with PRoPE attention for camera-pose injection.
+
+    Mirrors pi3's PoseInjectBlock. By default (connect=False), the block does NOT
+    add a residual from the input — the output is purely from attention + FFN.
+    """
+
     def __init__(
         self,
         dim: int,
@@ -23,162 +151,257 @@ class Block(nn.Module):
         qkv_bias: bool = True,
         proj_bias: bool = True,
         ffn_bias: bool = True,
-        drop: float = 0.0,
-        attn_drop: float = 0.0,
-        init_values=None,
-        act_layer: Callable[..., nn.Module] = nn.GELU,
-        norm_layer: Callable[..., nn.Module] = nn.LayerNorm,
-        attn_class: Callable[..., nn.Module] = Attention,
-        ffn_layer: Callable[..., nn.Module] = Mlp,
-        qk_norm: bool = False,
-        fused_attn: bool = True,  # use F.scaled_dot_product_attention or not
-        rope=None,
-    ) -> None:
+        qk_norm: bool = True,
+        init_values: float | None = 0.01,
+        norm_layer: type[nn.Module] = nn.LayerNorm,
+        act_layer: type[nn.Module] = nn.GELU,
+        freq_base: float = 100.0,
+    ):
         super().__init__()
-
         self.norm1 = norm_layer(dim)
-
-        self.attn = attn_class(
+        self.attn = PRoPEAttention(
             dim,
             num_heads=num_heads,
             qkv_bias=qkv_bias,
             proj_bias=proj_bias,
-            attn_drop=attn_drop,
-            proj_drop=drop,
             qk_norm=qk_norm,
-            fused_attn=fused_attn,
-            rope=rope,
+            norm_layer=norm_layer,
+            freq_base=freq_base,
         )
         self.ls1 = LayerScale(dim, init_values=init_values) if init_values else nn.Identity()
-        
-        self.norm2 = norm_layer(dim)
-        mlp_hidden_dim = int(dim * mlp_ratio)
-        self.mlp = ffn_layer(
-            in_features=dim, hidden_features=mlp_hidden_dim, act_layer=act_layer, drop=drop, bias=ffn_bias
-        )
-        self.ls2 = LayerScale(dim, init_values=init_values) if init_values else nn.Identity()
-        
 
-    def forward(self, x: Tensor, pos=None, attn_mask=None) -> Tensor:
-        x = x + self.ls1(self.attn(self.norm1(x), pos=pos, attn_mask=attn_mask)) # [, 257, 1152]
-        x = x + self.ls2(self.mlp(self.norm2(x)))
-        return x
+        self.norm2 = norm_layer(dim)
+        hidden = int(dim * mlp_ratio)
+        self.mlp = Mlp(in_features=dim, hidden_features=hidden, act_layer=act_layer, bias=ffn_bias)
+        self.ls2 = LayerScale(dim, init_values=init_values) if init_values else nn.Identity()
+
+    def forward(
+        self,
+        x: Tensor,
+        poses: Tensor,
+        image_h: int,
+        image_w: int,
+        patch_h: int,
+        patch_w: int,
+        Ks: Tensor | None = None,
+        connect: bool = False,
+        attn_mask: Tensor | None = None,
+    ) -> Tensor:
+        # `poses` here are OpenCV-convention camera-to-world (C2W) matrices —
+        # `libero_policy._mujoco_to_opencv_extrinsic` upstream converts the raw
+        # MuJoCo C2W (y-up / z-back) into OpenCV (y-down / z-forward). PRoPE's
+        # `prope.prepare_apply_fns` expects `viewmats` in world-to-camera (W2C)
+        # form (see its docstring: "viewmats: camera<-world"), so we invert
+        # here. The local variable name `extrinsics` is legacy; it holds W2C.
+        extrinsics = se3_inverse(poses)
+
+        def attn_residual(x: Tensor) -> Tensor:
+            return self.ls1(self.attn(self.norm1(x), extrinsics, image_h, image_w, patch_h, patch_w, Ks, attn_mask))
+
+        def ffn_residual(x: Tensor) -> Tensor:
+            return self.ls2(self.mlp(self.norm2(x)))
+
+        if connect:
+            return x + attn_residual(x) + ffn_residual(x)
+        return attn_residual(x) + ffn_residual(x)
+
 
 class CrossViewFusion(nn.Module):
-    def __init__(self, aa_order='fg', embed_dim=1024, num_heads=8, mlp_ratio=4.0, qk_norm=True, rope_freq=100, 
-                 qkv_bias=True, proj_bias=True, ffn_bias=True, init_values=0.01):
+    def __init__(
+        self,
+        aa_order: str = "fg",
+        embed_dim: int = 1024,
+        num_heads: int = 8,
+        mlp_ratio: float = 4.0,
+        qk_norm: bool = True,
+        rope_freq: int = 100,
+        qkv_bias: bool = True,
+        proj_bias: bool = True,
+        ffn_bias: bool = True,
+        init_values: float = 0.01,
+        prope_layer_idx: tuple[int, ...] = (),
+        prope_freq_base: float = 100.0,
+    ):
         super().__init__()
-        self.aa_order = aa_order 
-        self.use_reentrant=False
-        self.rope = RotaryPositionEmbedding2D(frequency=rope_freq) if rope_freq > 0 else None 
-        
-        self.frame_blocks = nn.ModuleList([
-            Block(
-                dim=embed_dim,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                qkv_bias=qkv_bias,
-                proj_bias=proj_bias,
-                ffn_bias=ffn_bias,
-                init_values=init_values,
-                qk_norm=qk_norm,
-                rope=self.rope,
-            )for attn_type in aa_order if attn_type=='f'
-        ])
+        self.aa_order = aa_order
+        self.rope = RotaryPositionEmbedding2D(frequency=rope_freq) if rope_freq > 0 else None
+        self.prope_after_global = set(prope_layer_idx)
 
-        self.global_blocks = nn.ModuleList([
-            Block(
-                dim=embed_dim,
-                num_heads=num_heads,
-                mlp_ratio=mlp_ratio,
-                qkv_bias=qkv_bias,
-                proj_bias=proj_bias,
-                ffn_bias=ffn_bias,
-                init_values=init_values,
-                qk_norm=qk_norm,
-                rope=self.rope,
+        # Validate that every requested PRoPE insertion point refers to an
+        # existing global block in aa_order. Without this guard, entries >=
+        # num_global_blocks silently create `pose_inject_blocks` that can never
+        # be reached by `forward`, which (a) wastes parameters, (b) breaks DDP
+        # without find_unused_parameters=True, and (c) silently hides a config
+        # typo. Example: prope_layer_idx=(0, 1) with aa_order="fg" is invalid
+        # because global_idx only ever reaches 0.
+        if self.prope_after_global:
+            num_global_blocks = sum(1 for t in aa_order if t == "g")
+            invalid = sorted(i for i in self.prope_after_global if not 0 <= i < num_global_blocks)
+            if invalid:
+                raise ValueError(
+                    f"cross_view.prope_layer_idx={tuple(prope_layer_idx)} has entries outside "
+                    f"the valid range [0, {num_global_blocks}) for aa_order={aa_order!r}: "
+                    f"{invalid}. Either reduce prope_layer_idx or extend aa_order to include "
+                    "more 'g' blocks."
+                )
+
+        self.frame_blocks = nn.ModuleList(
+            [
+                Block(
+                    dim=embed_dim,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    proj_bias=proj_bias,
+                    ffn_bias=ffn_bias,
+                    init_values=init_values,
+                    qk_norm=qk_norm,
+                    rope=self.rope,
+                )
+                for attn_type in aa_order
+                if attn_type == "f"
+            ]
+        )
+        self.global_blocks = nn.ModuleList(
+            [
+                Block(
+                    dim=embed_dim,
+                    num_heads=num_heads,
+                    mlp_ratio=mlp_ratio,
+                    qkv_bias=qkv_bias,
+                    proj_bias=proj_bias,
+                    ffn_bias=ffn_bias,
+                    init_values=init_values,
+                    qk_norm=qk_norm,
+                    rope=self.rope,
+                )
+                for attn_type in aa_order
+                if attn_type == "g"
+            ]
+        )
+
+        # PRoPE pose-injection blocks, one per entry in prope_layer_idx
+        if self.prope_after_global:
+            self.pose_inject_blocks = nn.ModuleList(
+                [
+                    PoseInjectBlock(
+                        dim=embed_dim,
+                        num_heads=num_heads,
+                        mlp_ratio=mlp_ratio,
+                        qkv_bias=qkv_bias,
+                        proj_bias=proj_bias,
+                        ffn_bias=ffn_bias,
+                        init_values=init_values,
+                        qk_norm=qk_norm,
+                        freq_base=prope_freq_base,
+                    )
+                    for _ in prope_layer_idx
+                ]
             )
-            for attn_type in aa_order if attn_type=='g'
-        ])
 
-    def forward(self, tokens, mask=None, pos=None):
-        B, S, P, C = tokens.shape # [B, 3, 257, 1152]
-        
-        frame_idx, global_idx = 0, 0
+    def forward(
+        self,
+        tokens,
+        mask=None,
+        pos=None,
+        poses: Tensor | None = None,
+        image_h: int = 0,
+        image_w: int = 0,
+        patch_h: int = 0,
+        patch_w: int = 0,
+        Ks: Tensor | None = None,
+    ):  
+        bsz, num_views, num_tokens, dim = tokens.shape
+
+        frame_idx = 0
+        global_idx = 0
+        pose_inject_idx = 0
         for attn_type in self.aa_order:
             if attn_type == "f":
-                tokens = self._process_frame_attention(tokens, B, S, P, C, frame_idx, mask=mask, pos=pos)
+                tokens = self._process_frame_attention(tokens, bsz, num_views, num_tokens, dim, frame_idx, pos=pos, mask=mask)
                 frame_idx += 1
             elif attn_type == "g":
-                tokens = self._process_global_attention(tokens, B, S, P, C, global_idx, mask=mask, pos=pos)
+                tokens = self._process_global_attention(tokens, bsz, num_views, num_tokens, dim, global_idx, pos=pos, mask=mask)
+                # Inject PRoPE after this global block if configured
+                if global_idx in self.prope_after_global and poses is not None:
+                    tokens = tokens.reshape(bsz, num_views, num_tokens, dim)
+                    # Same convention as _process_global_attention: flatten the
+                    # per-view validity mask into (B, V*T) and invert so that
+                    # True == blocked for PRoPEAttention.
+                    prope_mask = (
+                        ~mask.reshape(bsz, num_views * num_tokens) if mask is not None else None
+                    )
+                    pose_feat = self.pose_inject_blocks[pose_inject_idx](
+                        tokens.reshape(bsz, num_views * num_tokens, dim),
+                        poses, image_h, image_w, patch_h, patch_w, Ks=Ks,
+                        attn_mask=prope_mask,
+                    )
+                    pose_feat = pose_feat.reshape(bsz, num_views, num_tokens, dim)
+                    # Per-view validity: `stack_per_cam` upstream filled missing
+                    # extrinsics with identity, which produces meaningless PRoPE
+                    # transforms on invalid-view queries. `prope_mask` already
+                    # blocks these views as keys, but their queries still
+                    # accumulate an attention residual. Zero the residual for
+                    # views that are fully invalid so PRoPE pose_inject_blocks
+                    # don't receive gradient from fabricated-pose views.
+                    if mask is not None:
+                        view_valid = mask.any(dim=-1)  # (B, V), True if any token in view is valid
+                        pose_feat = pose_feat * view_valid[:, :, None, None].to(pose_feat.dtype)
+                    tokens = tokens + pose_feat
+                    pose_inject_idx += 1
                 global_idx += 1
             else:
                 raise ValueError(f"Unknown attention type: {attn_type}")
 
-        return tokens.view(B, S, P, C)
-    
-    def _process_frame_attention(self, tokens, B, S, P, C, layer_idx, pos=None, mask=None):
-        if tokens.shape != (B * S, P, C):
-            tokens = tokens.reshape(B, S, P, C).reshape(B * S, P, C)
-        if pos is not None and pos.shape != (B * S, P, 2):
-            pos = pos.reshape(B, S, P, 2).reshape(B * S, P, 2)
-            
-        frame_mask = ~mask.reshape(B*S, P) if mask is not None else None
+        return tokens.reshape(bsz, num_views, num_tokens, dim)
 
-        # remove checkpoint: tokens = checkpoint(self.frame_blocks[layer_idx], tokens, pos, frame_mask, use_reentrant=self.use_reentrant)
-        tokens = self.frame_blocks[layer_idx](tokens, pos=pos, attn_mask=frame_mask)
+    def _process_frame_attention(self, tokens, bsz, num_views, num_tokens, dim, layer_idx, pos=None, mask=None):
+        if tokens.shape != (bsz * num_views, num_tokens, dim):
+            tokens = tokens.reshape(bsz, num_views, num_tokens, dim).reshape(bsz * num_views, num_tokens, dim)
+        if pos is not None and pos.shape != (bsz * num_views, num_tokens, 2):
+            pos = pos.reshape(bsz, num_views, num_tokens, 2).reshape(bsz * num_views, num_tokens, 2)
 
-        return tokens
+        frame_mask = ~mask.reshape(bsz * num_views, num_tokens) if mask is not None else None
+        return self.frame_blocks[layer_idx](tokens, pos=pos, attn_mask=frame_mask)
 
-    def _process_global_attention(self, tokens, B, S, P, C, global_idx, pos=None, mask=None):
-        
-        if tokens.shape != (B, S * P, C):
-            tokens = tokens.reshape(B, S, P, C).reshape(B, S * P, C)
-        if pos is not None and pos.shape != (B, S * P, 2):
-            pos = pos.reshape(B, S, P, 2).reshape(B, S * P, 2)
+    def _process_global_attention(self, tokens, bsz, num_views, num_tokens, dim, layer_idx, pos=None, mask=None):
+        if tokens.shape != (bsz, num_views * num_tokens, dim):
+            tokens = tokens.reshape(bsz, num_views, num_tokens, dim).reshape(bsz, num_views * num_tokens, dim)
+        if pos is not None and pos.shape != (bsz, num_views * num_tokens, 2):
+            pos = pos.reshape(bsz, num_views, num_tokens, 2).reshape(bsz, num_views * num_tokens, 2)
 
-        global_mask = ~mask.reshape(B, S * P) if mask is not None else None
-
-        # tokens = checkpoint(self.global_blocks[global_idx], tokens, pos, global_mask, use_reentrant=self.use_reentrant)
-        tokens = self.global_blocks[global_idx](tokens, pos=pos, attn_mask=global_mask)
-
-        return tokens
+        global_mask = ~mask.reshape(bsz, num_views * num_tokens) if mask is not None else None
+        return self.global_blocks[layer_idx](tokens, pos=pos, attn_mask=global_mask)
 
 
 class SimpleCrossViewFusion(nn.Module):
-    def __init__(self, embed_dim, num_heads=8, mlp_ratio=4.0):
+    def __init__(self, embed_dim: int, num_heads: int = 8, mlp_ratio: float = 4.0):
         super().__init__()
 
         self.norm1 = modeling_gemma.GemmaRMSNorm(embed_dim)
-        self.attn = nn.MultiheadAttention(
-            embed_dim=embed_dim,
-            num_heads=num_heads,
-            batch_first=True
-        )
+        self.attn = nn.MultiheadAttention(embed_dim=embed_dim, num_heads=num_heads, batch_first=True)
 
         self.norm2 = modeling_gemma.GemmaRMSNorm(embed_dim)
-
         hidden_dim = int(embed_dim * mlp_ratio)
-
         self.mlp = nn.Sequential(
             nn.Linear(embed_dim, hidden_dim),
             nn.GELU(),
             nn.Linear(hidden_dim, embed_dim),
         )
 
-    def forward(self, x, mask=None, pos=None): # Note for simple CrossViewFusion, even though we pass pos, but we do not use it 
-        B, V, P, C = x.shape
-        x = x.reshape(B, V * P, C) 
-              
-        x_norm, _ = self.norm1(x) # [B, V*257, 1152]
-        
-        key_padding_mask = (mask == 0).view(B, V * P) if mask is not None else None
+    def forward(self, x, mask=None, pos=None):
+        del pos
+        bsz, num_views, num_tokens, dim = x.shape
+        x = x.reshape(bsz, num_views * num_tokens, dim)
+
+        x_norm, _ = self.norm1(x)
+        key_padding_mask = (mask == 0).reshape(bsz, num_views * num_tokens) if mask is not None else None
         attn_out, _ = self.attn(x_norm, x_norm, x_norm, key_padding_mask=key_padding_mask)
         x = x + attn_out
-        
+
         x_norm, _ = self.norm2(x)
         x = x + self.mlp(x_norm)
-        return x.reshape(B, V, P, C)
+        return x.reshape(bsz, num_views, num_tokens, dim)
 
 
 class CamPoseEncoder(nn.Module):
@@ -209,8 +432,11 @@ class PaliGemmaWithExpertModel(nn.Module):
         vlm_config,
         action_expert_config,
         *,
-        pose_enc_type: Literal["null", "relative_pose", "absolute_pose"] = "null",
-        cross_view_config: CrossViewFusionConfig = CrossViewFusionConfig(), 
+        pose_enc_type: Literal["null", "relative_pose", "absolute_pose", "prope"] = "null",
+        ray_enc_type: bool = False,
+        ray_input_mode: Literal["camera", "fixed_2d", "plucker"] = "camera",
+        view_enc_type: bool = False,
+        cross_view_config: CrossViewFusionConfig = CrossViewFusionConfig(),
         use_adarms=None,
         precision: Literal["bfloat16", "float32"] = "bfloat16",
     ):
@@ -257,28 +483,53 @@ class PaliGemmaWithExpertModel(nn.Module):
 
         self.cross_view_config = cross_view_config
         self.pose_enc_type = pose_enc_type
+        self.ray_enc_type = ray_enc_type
+        if ray_input_mode not in ("camera", "fixed_2d", "plucker"):
+            raise ValueError(f"Unsupported ray_input_mode: {ray_input_mode!r}")
+        self.ray_input_mode = ray_input_mode
+        self.view_enc_type = view_enc_type
         self.num_views = 3  # Pi-0: agent + wrist + wrist2
 
-        if self.cross_view_config.type != "none":
+        if view_enc_type:
             self.view_embedding = nn.Embedding(
                 num_embeddings=self.num_views,
                 embedding_dim=vlm_config_hf.vision_config.hidden_size,  # must match token dim D
             )
+            nn.init.zeros_(self.view_embedding.weight)
+
+        if self.cross_view_config.type != "none":
             self.position_getter = PositionGetter() if self.cross_view_config.rope_freq > 0 else None
-            
+
             if self.cross_view_config.type == "standard":
                 self.cross_view_fusion = CrossViewFusion(
-                    embed_dim=vlm_config_hf.vision_config.hidden_size, aa_order=cross_view_config.aa_order, 
-                    rope_freq=cross_view_config.rope_freq, init_values=cross_view_config.init_values, num_heads=cross_view_config.num_heads
+                    embed_dim=vlm_config_hf.vision_config.hidden_size,
+                    aa_order=self.cross_view_config.aa_order,
+                    rope_freq=self.cross_view_config.rope_freq,
+                    init_values=self.cross_view_config.init_values,
+                    num_heads=self.cross_view_config.num_heads,
+                    mlp_ratio=self.cross_view_config.mlp_ratio,
+                    qk_norm=self.cross_view_config.qk_norm,
+                    prope_layer_idx=self.cross_view_config.prope_layer_idx if pose_enc_type == "prope" else (),
+                    prope_freq_base=self.cross_view_config.rope_freq,
                 )
             elif self.cross_view_config.type == "simple":
                 self.cross_view_fusion = SimpleCrossViewFusion(
-                    embed_dim=vlm_config_hf.vision_config.hidden_size, num_heads=cross_view_config.num_heads
+                    embed_dim=vlm_config_hf.vision_config.hidden_size,
+                    num_heads=self.cross_view_config.num_heads,
+                    mlp_ratio=self.cross_view_config.mlp_ratio,
                 )
-                
-            
-        if pose_enc_type != "null":
+            else:
+                raise ValueError(f"Unsupported cross_view type: {self.cross_view_config.type}")
+        if pose_enc_type in ("relative_pose", "absolute_pose"):
             self.cam_pose_encoder = CamPoseEncoder(vlm_config_hf.vision_config.hidden_size)
+
+        if ray_enc_type:
+            vision_patch_size = vlm_config_hf.vision_config.patch_size
+            vision_dim = vlm_config_hf.vision_config.hidden_size
+            ray_in_chans = 6 if ray_input_mode == "plucker" else 2
+            self.ray_embed = PatchEmbed(patch_size=vision_patch_size, in_chans=ray_in_chans, embed_dim=vision_dim)
+            nn.init.constant_(self.ray_embed.proj.weight, 0)
+            nn.init.constant_(self.ray_embed.proj.bias, 0)
 
         self.to_bfloat16_for_selected_params(precision)
 
@@ -309,20 +560,111 @@ class PaliGemmaWithExpertModel(nn.Module):
         images: torch.Tensor,
         img_masks: torch.Tensor,
         cam_pos: dict | None = None,
+        cam_intr: dict | None = None,
         cam_keys: list | None = None,
-    ):  
+    ):
         B, V, C, H, W = images.shape
+        device = images.device
 
         vision_tower = self.paligemma.model.vision_tower
         projector = self.paligemma.model.multi_modal_projector
 
-        # --------- encode each image ---------
         images = images.reshape(B * V, C, H, W)
-        tokens = vision_tower(images).last_hidden_state  # [B*V, P, D]
+
+        # -------- pre-decoder ray-embedding injection (pi3x pattern) --------
+        # Compute the per-view ray embedding BEFORE SigLIP so that its
+        # transformer encoder sees intrinsic-aware patch tokens from layer 1.
+        # We pass it to SigLIP by setting a transient attribute on
+        # `vision_tower.vision_model.embeddings`, which the patched
+        # `SiglipVisionEmbeddings.forward` (transformers_replace) reads and adds
+        # between `patch_embedding` and the position embedding. The attribute is
+        # always cleared in the `finally` block so it never leaks across calls.
+        pending_ray_emb = None
+        if self.ray_enc_type and (cam_intr is not None or self.ray_input_mode == "fixed_2d"):
+            ray_dtype = self.ray_embed.proj.weight.dtype
+            if self.ray_input_mode == "fixed_2d":
+                # Capacity-matched no-geometry control: exercise exactly the
+                # same PatchEmbed parameters with a fixed image-coordinate grid,
+                # independent of the sample, view, intrinsics, or extrinsics.
+                grid_y = torch.linspace(-1.0, 1.0, H, device=device, dtype=ray_dtype)
+                grid_x = torch.linspace(-1.0, 1.0, W, device=device, dtype=ray_dtype)
+                yy, xx = torch.meshgrid(grid_y, grid_x, indexing="ij")
+                fixed_grid = torch.stack((xx, yy), dim=-1)
+                rays = fixed_grid[None, None].expand(B, V, -1, -1, -1)
+                intr_valid = torch.ones(V, dtype=torch.bool, device=device)
+            elif self.ray_input_mode == "plucker":
+                # R21 Plucker-ray conditioning: per-pixel 6D world-frame Plucker coordinates (d_w, o_w x d_w)
+                K_stack = []
+                T_stack = []
+                for cam_key in cam_keys:
+                    K_per = cam_intr.get(cam_key) if cam_intr is not None else None
+                    if K_per is None:
+                        K_per = torch.eye(3, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
+                    K_stack.append(K_per)
+                    T_per = cam_pos.get(cam_key) if cam_pos is not None else None
+                    if T_per is None:
+                        T_per = torch.eye(4, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
+                    T_stack.append(T_per)
+                cam_intr_stacked = torch.stack(K_stack, dim=1)  # (B, V, 3, 3)
+                cam_pose_stacked = torch.stack(T_stack, dim=1).float()  # (B, V, 4, 4) T_cam_to_base
+                pix = torch.from_numpy(get_pixel(H, W).T.reshape(H, W, 3)).to(device=device, dtype=torch.float32)
+                pix = pix[None].expand(B, -1, -1, -1)  # (B, H, W, 3)
+                K_inv = torch.linalg.inv(cam_intr_stacked.float())
+                d_cam = torch.einsum("bvij, bhwj -> bvhwi", K_inv, pix)  # (B, V, H, W, 3)
+                d_cam = d_cam / torch.linalg.norm(d_cam, dim=-1, keepdim=True).clamp(min=1e-6)
+                R_c2w = cam_pose_stacked[..., :3, :3]  # (B, V, 3, 3)
+                o_w = cam_pose_stacked[..., :3, 3][:, :, None, None, :].expand(-1, -1, H, W, -1)  # (B, V, H, W, 3)
+                d_w = torch.einsum("bvij, bvhwj -> bvhwi", R_c2w, d_cam)
+                d_w = d_w / torch.linalg.norm(d_w, dim=-1, keepdim=True).clamp(min=1e-6)
+                m_w = torch.cross(o_w, d_w, dim=-1)
+                rays = torch.cat([d_w, m_w], dim=-1).to(ray_dtype)  # (B, V, H, W, 6)
+                intr_valid = torch.tensor(
+                    [(cam_intr is not None and cam_intr.get(ck) is not None)
+                     and (cam_pos is not None and cam_pos.get(ck) is not None) for ck in cam_keys],
+                    dtype=torch.bool,
+                    device=device,
+                )
+            else:
+                # (B, V, 3, 3) intrinsic stack with identity fallback for missing Ks.
+                K_stack = []
+                for cam_key in cam_keys:
+                    K_per = cam_intr.get(cam_key)
+                    if K_per is None:
+                        K_per = torch.eye(3, device=device, dtype=ray_dtype)[None].expand(B, -1, -1)
+                    K_stack.append(K_per)
+                cam_intr_stacked = torch.stack(K_stack, dim=1)
+                pix = torch.from_numpy(get_pixel(H, W).T.reshape(H, W, 3)).to(device=device, dtype=ray_dtype)
+                pix = pix[None].expand(B, -1, -1, -1)  # (B, H, W, 3)
+                K_inv = torch.linalg.inv(cam_intr_stacked.float()).to(ray_dtype)  # fp32 invert for stability
+                rays = torch.einsum("bvij, bhwj -> bvhwi", K_inv, pix)[..., :2]  # (B, V, H, W, 2)
+                intr_valid = torch.tensor(
+                    [cam_intr.get(cam_key) is not None for cam_key in cam_keys],
+                    dtype=torch.bool,
+                    device=device,
+                )
+            ray_ch = rays.shape[-1]
+            ray_emb_bv = self.ray_embed(
+                rays.reshape(B * V, H, W, ray_ch).permute(0, 3, 1, 2)
+            )  # (B*V, N, D_vision)
+            # Per-view validity: zero out contributions from views without a real
+            # K so the zero-init ray_embed isn't driven by the identity fallback
+            # (and so no gradient leaks back through `self.ray_embed` from
+            # missing-intrinsic views).
+            N_ray, D_ray = ray_emb_bv.shape[1], ray_emb_bv.shape[2]
+            ray_emb_bv = ray_emb_bv.reshape(B, V, N_ray, D_ray)
+            ray_emb_bv = ray_emb_bv * intr_valid[None, :, None, None].to(ray_emb_bv.dtype)
+            pending_ray_emb = ray_emb_bv.reshape(B * V, N_ray, D_ray)
+
+        emb_module = vision_tower.vision_model.embeddings
+        emb_module._pending_ray_emb = pending_ray_emb
+        try:
+            tokens = vision_tower(images).last_hidden_state  # [B*V, P, D]
+        finally:
+            emb_module._pending_ray_emb = None
+
         P, D = tokens.shape[1], tokens.shape[2]
         tokens = tokens.reshape(B, V, P, D)
         masks = img_masks[:, :, None].expand(B, V, P).clone()
-
         # -------- helpers --------
         def encode_pose(pose):
             R = pose[..., :3, :3]
@@ -336,8 +678,28 @@ class PaliGemmaWithExpertModel(nn.Module):
         def compute_rel_pose(agent_T, wrist_T):
             return torch.linalg.inv(agent_T) @ wrist_T  # (B,4,4)
 
+        def stack_per_cam(cam_map: dict | None, eye_dim: int) -> torch.Tensor | None:
+            """Stack a {cam_key: (B, D, D) | None} dict to (B, V, D, D) along cam_keys,
+            filling missing entries with identity. Returns None if cam_map is None."""
+            if cam_map is None:
+                return None
+            out = []
+            for cam_key in cam_keys:
+                T = cam_map.get(cam_key)
+                if T is None:
+                    T = torch.eye(eye_dim, device=device, dtype=tokens.dtype)[None].expand(B, -1, -1)
+                out.append(T)
+            return torch.stack(out, dim=1)
+
+        # -------- ray direction embedding (from intrinsics) --------
+        # Relocated: the ray embedding is now injected BEFORE the SigLIP
+        # transformer encoder (pi3x pattern) via the `_pending_ray_emb`
+        # attribute hook set above. See the block near the top of this method
+        # and the patched `SiglipVisionEmbeddings.forward` in
+        # `models_pytorch/transformers_replace/models/siglip/modeling_siglip.py`.
+
         # --------- camera token injection ---------
-        if self.pose_enc_type != "null":
+        if self.pose_enc_type in ["relative_pose", "absolute_pose"]:
             cam_tokens = []
 
             if self.pose_enc_type == "relative_pose":
@@ -345,10 +707,10 @@ class PaliGemmaWithExpertModel(nn.Module):
 
                 for cam_key in cam_keys:
                     if cam_key == "base" or cam_pos.get(cam_key) is None:
-                        cam_tokens.append(make_null_token()) # (B,1,D)
+                        cam_tokens.append(make_null_token())
                     elif cam_pos.get(cam_key) is not None:
                         wrist_T = compute_rel_pose(agent_T, cam_pos[cam_key])  # (B,4,4)
-                        cam_token = self.cam_pose_encoder(encode_pose(wrist_T)).unsqueeze(1) # (B,1,D)
+                        cam_token = self.cam_pose_encoder(encode_pose(wrist_T)).unsqueeze(1)
                         cam_tokens.append(cam_token)
 
             elif self.pose_enc_type == "absolute_pose":
@@ -358,39 +720,60 @@ class PaliGemmaWithExpertModel(nn.Module):
                         cam_tokens.append(cam_token)
                     else:
                         cam_tokens.append(make_null_token())
-                        
             cam_tokens = torch.stack(cam_tokens, dim=1)  # (B,V,1,D)
             tokens = torch.cat([cam_tokens, tokens], dim=2)  # [B, V, P+1, D]
             P = P + 1
 
             # ------ update the image masks ------
-            pose_valid = img_masks[:, :, None]             #(B, V, 1)
-            masks = torch.cat([pose_valid, masks], dim=-1) #(B, V, 257)
+            pose_valid = img_masks[:, :, None]
+            masks = torch.cat([pose_valid, masks], dim=-1)
+            
+        elif self.pose_enc_type == "prope" and self.cross_view_config.type != "none":
+            prope_poses = stack_per_cam(cam_pos, 4)  # (B, V, 4, 4)
+
+        # -------- view embedding --------
+        if self.view_enc_type:
+            view_ids = torch.arange(V, device=tokens.device)
+            view_embed = self.view_embedding(view_ids)
+            tokens = tokens + view_embed[None, :, None, :]
 
         # -------- cross-view fusion --------
-        if self.cross_view_config.type != 'none':
-            view_ids = torch.arange(V, device=tokens.device)
-            view_embed = self.view_embedding(view_ids)  # (V,D)
-            tokens = tokens + view_embed[None, :, None, :]  # [B, V, 257, 1152]
-            
+        if self.cross_view_config.type != "none":
             pos = None
             if self.cross_view_config.rope_freq > 0:
                 patch_size = vision_tower.config.patch_size
                 pos = self.position_getter(B * V, H // patch_size, W // patch_size, device=tokens.device)
-                
-                # do not use position embedding for camera tokens, set pos to 0 
-                num_special = 1 if self.pose_enc_type != "null" else 0
+                num_special = 1 if self.pose_enc_type not in ("null", "prope") else 0
                 if num_special >= 1:
                     pos = pos + 1
-                    pos_special = torch.zeros(B * V, num_special, 2).to(tokens.device).to(pos.dtype) # [B*V, 1, 2]
-                    pos = torch.cat([pos_special, pos], dim=1) # (B*V, P+1, 2)
+                    pos_special = torch.zeros(B * V, num_special, 2, device=tokens.device, dtype=pos.dtype)
+                    pos = torch.cat([pos_special, pos], dim=1)
 
-            tokens = self.cross_view_fusion(tokens, mask=masks, pos=pos)
+            # Pass PRoPE args when pose_enc_type == "prope" (extrinsics only)
+            prope_kwargs = {}
+            if self.pose_enc_type == "prope":
+                patch_size = vision_tower.config.patch_size
+                prope_kwargs = dict(
+                    poses=prope_poses,
+                    image_h=H,
+                    image_w=W,
+                    patch_h=H // patch_size,
+                    patch_w=W // patch_size,
+                    Ks=stack_per_cam(cam_intr, 3),
+                )
+
+            tokens = self.cross_view_fusion(tokens, mask=masks, pos=pos, **prope_kwargs)
+
+        # Post-fusion, pre-projector patch tokens for downstream auxiliary heads.
+        # Strip the leading cam_token (when pose_enc_type prepends one) so consumers
+        # see exactly patch_h*patch_w tokens.
+        num_special = 1 if self.pose_enc_type in ("relative_pose", "absolute_pose") else 0
+        fused_tokens = tokens[:, :, num_special:, :]  # (B, V, patch_h*patch_w, D)
 
         # -------- projector --------
         tokens = tokens.reshape(B * V, P, D)
         tokens = projector(tokens)
-        return tokens.reshape(B, V * P, -1), masks.reshape(B, V * P)
+        return tokens.reshape(B, V * P, -1), masks.reshape(B, V * P), fused_tokens
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.language_model.embed_tokens(tokens)

@@ -97,6 +97,28 @@ class Observation(Generic[ArrayT]):
     # ------ new optional field ------
     agent_extrinsic: at.Float[ArrayT, "*b 4 4"] | None = None
     wrist_extrinsic: at.Float[ArrayT, "*b 4 4"] | None = None
+    agent_intrinsic: at.Float[ArrayT, "*b 3 3"] | None = None
+    wrist_intrinsic: at.Float[ArrayT, "*b 3 3"] | None = None
+    # Optional second wrist (3-cam bimanual setups, e.g. RoboTwin's right_camera).
+    # Default None preserves the 2-cam LIBERO behavior; PyTorch model code falls
+    # back to identity / no-op when these are None.
+    right_wrist_extrinsic: at.Float[ArrayT, "*b 4 4"] | None = None
+    right_wrist_intrinsic: at.Float[ArrayT, "*b 3 3"] | None = None
+
+    # Pi3x patch-resolution distillation targets, stacked across views in the order
+    # `(base_0_rgb, left_wrist_0_rgb, ...)`. V is typically 2 for LIBERO (third view
+    # is the padded right_wrist with no teacher target). Set when training with the
+    # `pi3x_targets_root` data config; consumed by the auxiliary point head loss.
+    pi3x_target_xy: at.Float[ArrayT, "*b v ph pw 2"] | None = None
+    pi3x_target_logz: at.Float[ArrayT, "*b v ph pw 1"] | None = None
+    pi3x_target_conf: at.Float[ArrayT, "*b v ph pw 1"] | None = None
+    # Generic point-map targets used by mixed simulator-GT/Pi3X distillation.
+    # `point_target_source` is the GT fraction: 1 for GT, 0 for Pi3X, or alpha
+    # for dual-loss GT branch weighting.
+    point_target_xy: at.Float[ArrayT, "*b v ph pw 2"] | None = None
+    point_target_logz: at.Float[ArrayT, "*b v ph pw 1"] | None = None
+    point_target_conf: at.Float[ArrayT, "*b v ph pw 1"] | None = None
+    point_target_source: at.Float[ArrayT, "*b"] | None = None
 
     # Tokenized prompt.
     tokenized_prompt: at.Int[ArrayT, "*b l"] | None = None
@@ -121,13 +143,32 @@ class Observation(Generic[ArrayT]):
             if data["image"][key].dtype == np.uint8:
                 data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
             elif hasattr(data["image"][key], "dtype") and data["image"][key].dtype == torch.uint8:
-                data["image"][key] = data["image"][key].to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+                image = data["image"][key].to(torch.float32)
+                if image.ndim >= 4 and image.shape[1] == 3:
+                    # Data transforms such as AlohaInputs / RobotwinInputs emit CHW.
+                    data["image"][key] = image / 255.0 * 2.0 - 1.0
+                elif image.ndim >= 4 and image.shape[-1] == 3:
+                    # Some external clients hand over HWC images.
+                    data["image"][key] = image.permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+                else:
+                    raise ValueError(f"Expected uint8 image {key!r} to be BCHW or BHWC with 3 channels, got {tuple(image.shape)}")
         return cls(
             images=data["image"],
             image_masks=data["image_mask"],
             state=data["state"],
             agent_extrinsic=data.get("agent_extrinsic"),  # ---- NEW ----
             wrist_extrinsic=data.get("wrist_extrinsic"),  # ---- NEW ----
+            agent_intrinsic=data.get("agent_intrinsic"),
+            wrist_intrinsic=data.get("wrist_intrinsic"),
+            right_wrist_extrinsic=data.get("right_wrist_extrinsic"),
+            right_wrist_intrinsic=data.get("right_wrist_intrinsic"),
+            pi3x_target_xy=data.get("pi3x_target_xy"),
+            pi3x_target_logz=data.get("pi3x_target_logz"),
+            pi3x_target_conf=data.get("pi3x_target_conf"),
+            point_target_xy=data.get("point_target_xy"),
+            point_target_logz=data.get("point_target_logz"),
+            point_target_conf=data.get("point_target_conf"),
+            point_target_source=data.get("point_target_source"),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
@@ -203,10 +244,27 @@ def preprocess_observation(
         else:
             out_masks[key] = jnp.asarray(observation.image_masks[key])
 
+    # NOTE: the JAX path does not yet scale intrinsics when images are resized
+    # (see preprocessing_pytorch.py for the reference scaling). For LIBERO the
+    # data transforms resize upstream so image_resolution usually matches and
+    # no scale is needed; we propagate raw values here.
     return Observation(
         images=out_images,
         image_masks=out_masks,
         state=observation.state,
+        agent_extrinsic=observation.agent_extrinsic,
+        wrist_extrinsic=observation.wrist_extrinsic,
+        agent_intrinsic=observation.agent_intrinsic,
+        wrist_intrinsic=observation.wrist_intrinsic,
+        right_wrist_extrinsic=observation.right_wrist_extrinsic,
+        right_wrist_intrinsic=observation.right_wrist_intrinsic,
+        pi3x_target_xy=observation.pi3x_target_xy,
+        pi3x_target_logz=observation.pi3x_target_logz,
+        pi3x_target_conf=observation.pi3x_target_conf,
+        point_target_xy=observation.point_target_xy,
+        point_target_logz=observation.point_target_logz,
+        point_target_conf=observation.point_target_conf,
+        point_target_source=observation.point_target_source,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,
@@ -249,7 +307,25 @@ class BaseModelConfig(abc.ABC):
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
         model = pi0_pytorch.PI0Pytorch(config=train_config.model)
-        safetensors.torch.load_model(model, weight_path)
+        missing, unexpected = safetensors.torch.load_model(model, weight_path, strict=False)
+
+        # PyTorch EMA checkpoints are saved from ``model.state_dict()``. That
+        # state dict contains both names for PaliGemma's tied input/output
+        # embedding, while safetensors' model loader intentionally keeps only
+        # one name for shared tensors. The extra alias is therefore harmless,
+        # but every other compatibility mismatch should remain a hard error.
+        allowed_unexpected = {
+            "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight",
+        }
+        disallowed_unexpected = set(unexpected) - allowed_unexpected
+        if missing or disallowed_unexpected:
+            raise RuntimeError(
+                "Error(s) in loading state_dict for "
+                f"{model.__class__.__name__}: missing={sorted(missing)}, "
+                f"unexpected={sorted(disallowed_unexpected)}"
+            )
+        if unexpected:
+            logger.info("Ignored tied-weight checkpoint alias(es): %s", sorted(unexpected))
         return model
 
     @abc.abstractmethod

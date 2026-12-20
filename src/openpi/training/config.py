@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -13,13 +14,18 @@ import flax.nnx as nnx
 from typing_extensions import override
 import tyro
 
+import openpi.models.cross_view_config as cross_view_config
 import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
+import openpi.models.point_head_config as point_head_config
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.real_robot_policy as real_robot_policy
+import openpi.policies.robocasa_policy as robocasa_policy
+import openpi.policies.robotwin_policy as robotwin_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -34,6 +40,54 @@ ModelType: TypeAlias = _model.ModelType
 Filter: TypeAlias = nnx.filterlib.Filter
 
 HF_NAME = "glbreeze"
+
+
+def _get_local_geo_root() -> pathlib.Path:
+    env_root = os.environ.get("OPENPI_GEO_ROOT")
+    if env_root:
+        return pathlib.Path(env_root).expanduser().resolve()
+    return pathlib.Path(__file__).resolve().parents[4]
+
+
+LOCAL_GEO_ROOT = _get_local_geo_root()
+LOCAL_OPENPI_CACHE = LOCAL_GEO_ROOT / ".cache" / "openpi"
+
+
+def _get_pi3x_targets_root(dataset_name: str, *, resolution: int | None = None) -> str:
+    if resolution is None:
+        override_env = "OPENPI_PI3X_TARGETS_BASE_DIR"
+        default_subdir = "pi3x_targets"
+    else:
+        override_env = f"OPENPI_PI3X_TARGETS_{resolution}_BASE_DIR"
+        default_subdir = f"pi3x_targets_{resolution}"
+
+    base_dir = os.environ.get(override_env)
+    if base_dir:
+        return str(pathlib.Path(base_dir).expanduser().resolve() / dataset_name)
+    return str((LOCAL_OPENPI_CACHE / default_subdir / dataset_name).resolve())
+
+
+ROBOCASA24_BUNDLE = pathlib.Path(
+    os.environ.get("ROBOCASA24_BUNDLE", "/scratch/yz11445/robocasa-human50")
+).expanduser()
+ROBOCASA24_LEROBOT_ROOT = pathlib.Path(
+    os.environ.get("ROBOCASA24_LEROBOT_ROOT", "/scratch/yz11445/robocasa24/all24_human_camaware")
+).expanduser()
+ROBOCASA24_ASSETS_DIR = pathlib.Path(
+    os.environ.get("ROBOCASA24_ASSETS_DIR", "/scratch/yz11445/pi0_robocasa24")
+).expanduser()
+ROBOCASA24_PI3X_TARGETS_ROOT = pathlib.Path(
+    os.environ.get(
+        "ROBOCASA24_PI3X_TARGETS_ROOT",
+        "/scratch/yz11445/pi3x_targets_224/robocasa24_all24_human_camaware",
+    )
+).expanduser()
+ROBOCASA24_GT_TARGETS_ROOT = pathlib.Path(
+    os.environ.get(
+        "ROBOCASA24_GT_TARGETS_ROOT",
+        "/scratch/yz11445/.cache/openpi/gt_point_targets_grid224_camfix/robocasa24_all24_human_camaware",
+    )
+).expanduser()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +121,18 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    # Optional local root for a LeRobot dataset. When set, the loader reads the
+    # dataset directly from disk instead of from `HF_LEROBOT_HOME / repo_id`.
+    local_dataset_root: str | None = None
+    # Optional LeRobot video decoder backend override. Useful when the default
+    # `torchcodec` backend is unavailable in the runtime environment.
+    video_backend: str | None = None
+    # Optional subset of LeRobot video keys to decode per sample. This keeps
+    # real-robot training from decoding camera streams that the config does not use.
+    selected_video_keys: Sequence[str] = ()
+    # Optional root for a predecoded array-backed video cache. When present, the
+    # local LeRobot loader reads `.npy` frames instead of seeking source mp4s.
+    predecoded_video_cache_root: str | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -91,6 +157,9 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Optional subset of LeRobot task indices to include during training.
+    task_indices: Sequence[int] = ()
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -281,6 +350,338 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class LeRobotRobotwinDataConfig(DataConfigFactory):
+    # If true, convert joint dimensions to deltas while keeping grippers absolute.
+    use_delta_joint_actions: bool = True
+    # If provided, inject this prompt when dataset/inference inputs do not already contain one.
+    default_prompt: str | None = None
+    # If true, map the Aloha-style joint/gripper conventions into the pi pretraining convention.
+    adapt_to_pi: bool = True
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        data_transforms = _transforms.Group(
+            inputs=[robotwin_policy.RobotwinInputs(model_type=model_config.model_type, adapt_to_pi=self.adapt_to_pi)],
+            outputs=[robotwin_policy.RobotwinOutputs(adapt_to_pi=self.adapt_to_pi)],
+        )
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotRobotwinCamDataConfig(DataConfigFactory):
+    """Cam-aware RoboTwin2.0 LeRobot v2.1 config: 3 cams + per-cam K + per-cam T_wc.
+
+    Mirrors `LeRobotLiberoDataConfig` — same Pi3X / GT-mix point-target plumbing,
+    same `include_cam_extrinsics` switch — but maps RoboTwin's three cameras
+    (cam_high, cam_left_wrist, cam_right_wrist) into the model's agent / wrist /
+    right_wrist slots via `RobotwinCamInputs`.
+
+    Repack maps the converter's output schema:
+        observation.images.<cam>     -> observation/<cam>
+        observation.<cam>_extrinsic  -> observation/<cam>_extrinsic   (4,4 OpenCV T_wc)
+        observation.<cam>_intrinsic  -> observation/<cam>_intrinsic   (3,3)
+    """
+
+    use_delta_joint_actions: bool = True
+    default_prompt: str | None = None
+    # IMPORTANT: default False for RoboTwin. The `adapt_to_pi` path applies
+    # Trossen-Aloha-specific kinematics (joint flip mask and a gripper
+    # linear->angular transform with Trossen linkage constants
+    # arm_length=0.036, horn_radius=0.022, range [0.01844, 0.0580]).
+    # RoboTwin's aloha-agilex uses arx5 arms with gripper_scale=[-0.01, 0.045],
+    # so the Trossen transform collapses both open and closed gripper positions
+    # to ~-1 in pi0 angular space, destroying the gripper signal. Setting this
+    # True yielded 0% success on handover_block. Leave False unless you know
+    # the data is from real Trossen hardware.
+    adapt_to_pi: bool = False
+    include_cam_extrinsics: bool = False
+    pi3x_targets_root: str | None = None
+    gt_point_targets_root: str | None = None
+    point_target_gt_ratio: float = 0.5
+    point_target_mix_seed: int = 0
+    point_target_mix_mode: Literal["sample", "dual_loss"] = "sample"
+    # Mirrors LeRobotLiberoDataConfig.pi3x_cache_legacy_flip. Default False
+    # because the RoboTwin caches in this repo were built with the fixed
+    # cache_pi3x_targets._prep_images orientation. Set True only if you
+    # somehow re-cache against an old/legacy script.
+    pi3x_cache_legacy_flip: bool = False
+    # Cam → cache-subdir mapping for the point-target loaders. The left tuple
+    # entry is the model-side cam key (matches `embed_image`'s cam_keys, i.e.
+    # `name.split("_0_rgb")[0]`); the right entry is the on-disk subdirectory
+    # name under {pi3x,gt_point}_targets_224/<repo_id>/. RoboTwin has three
+    # real cameras (head + L/R wrist), so we supervise all three by default
+    # — distinct from LIBERO where right_wrist_0_rgb is a zero-padded null
+    # cam and is correctly excluded from the loader. The cache must contain
+    # subdirs matching this list (build with `cache_pi3x_targets.py --cam-spec
+    # agent:cam_high:cam_high_intrinsic,wrist:cam_left_wrist:cam_left_wrist_intrinsic,
+    # right_wrist:cam_right_wrist:cam_right_wrist_intrinsic`).
+    point_target_cams: tuple[tuple[str, str], ...] = (
+        ("base", "agent"),
+        ("left_wrist", "wrist"),
+        ("right_wrist", "right_wrist"),
+    )
+    # Model-side cam keys (left entry of `point_target_cams`) for which the Pi3X
+    # teacher is silenced — see `DualPointTargetLoader.pi3x_disabled_cams`. Used
+    # for RoboTwin's `right_wrist` where the gripper occludes the frame and Pi3X
+    # collapses to a depth prior. Only applies when both pi3x_targets_root and
+    # gt_point_targets_root are set with `point_target_mix_mode="dual_loss"`.
+    pi3x_disabled_cams: tuple[str, ...] = ()
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack passes the LeRobot-native dot-form keys straight through so the
+        # downstream RobotwinCamInputs / RobotwinInputs sees its expected keys.
+        # The repack is still required because we have to whitelist exactly what
+        # to keep AND inject point-target arrays via the loaders below.
+        repack_structure = {
+            "observation.images.cam_high": "observation.images.cam_high",
+            "observation.images.cam_left_wrist": "observation.images.cam_left_wrist",
+            "observation.images.cam_right_wrist": "observation.images.cam_right_wrist",
+            "observation.state": "observation.state",
+            "action": "action",
+            "task": "task",
+        }
+        if self.include_cam_extrinsics:
+            for cam in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
+                repack_structure[f"observation.{cam}_extrinsic"] = f"observation.{cam}_extrinsic"
+                repack_structure[f"observation.{cam}_intrinsic"] = f"observation.{cam}_intrinsic"
+        if self.pi3x_targets_root is not None or self.gt_point_targets_root is not None:
+            repack_structure["episode_index"] = "episode_index"
+            repack_structure["frame_index"] = "frame_index"
+
+        repack_inputs = [_transforms.RepackTransform(repack_structure)]
+        if self.pi3x_targets_root is not None and self.gt_point_targets_root is not None:
+            if self.point_target_mix_mode == "sample":
+                repack_inputs.append(
+                    libero_policy.MixedPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_ratio=self.point_target_gt_ratio,
+                        seed=self.point_target_mix_seed,
+                        cam_to_npz_subdir=self.point_target_cams,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                    )
+                )
+            elif self.point_target_mix_mode == "dual_loss":
+                repack_inputs.append(
+                    libero_policy.DualPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_weight=self.point_target_gt_ratio,
+                        cam_to_npz_subdir=self.point_target_cams,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                        pi3x_disabled_cams=self.pi3x_disabled_cams,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported point_target_mix_mode={self.point_target_mix_mode!r}")
+        elif self.pi3x_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.Pi3xLiberoTargetLoader(
+                    root=self.pi3x_targets_root,
+                    cam_to_npz_subdir=self.point_target_cams,
+                    pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                )
+            )
+        elif self.gt_point_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.MixedPointTargetLoader(
+                    pi3x_root=self.gt_point_targets_root,
+                    gt_root=self.gt_point_targets_root,
+                    gt_ratio=1.0,
+                    seed=self.point_target_mix_seed,
+                    cam_to_npz_subdir=self.point_target_cams,
+                )
+            )
+        repack_transform = _transforms.Group(inputs=repack_inputs)
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                robotwin_policy.RobotwinCamInputs(model_type=model_config.model_type, adapt_to_pi=self.adapt_to_pi)
+            ],
+            outputs=[robotwin_policy.RobotwinOutputs(adapt_to_pi=self.adapt_to_pi)],
+        )
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotRobocasaCamDataConfig(DataConfigFactory):
+    """Cam-aware RoboCasa LeRobot v2.1 config: 2-3 cams + per-cam K + T_wc.
+
+    Mirrors `LeRobotRobotwinCamDataConfig` — same Pi3X / GT-mix point-target
+    plumbing, same `include_cam_extrinsics` switch — but maps RoboCasa cameras
+    into the model's agent / wrist / right_wrist slots via `RobocasaCamInputs`.
+    RoboCasa365 uses all three cameras; RoboCasa v0 human50 uses two cameras
+    and pads right_wrist when `include_right_agentview=False`.
+
+    Repack maps the upstream LeRobot converter's keys:
+        observation.images.robot0_<cam>        -> observation/<cam>
+        observation.<cam>_extrinsic            -> observation/<cam>_extrinsic   (4,4 T_wc)
+        observation.<cam>_intrinsic            -> observation/<cam>_intrinsic   (3,3 natural OpenGL K)
+
+    where <cam> ∈ {agentview_left, agentview_right, eye_in_hand}. Set
+    `extrinsics_are_opencv=True` for LeRobot exports that already store
+    OpenCV-frame camera-to-world matrices; leave it false for raw MuJoCo /
+    OpenGL matrices. Existing RoboCasa24 checkpoints in this workspace were
+    trained with the legacy false setting.
+    """
+
+    # RoboCasa actions in the LeRobot row are absolute (eef_pos / eef_rot
+    # targets, not deltas), so a delta transform on the arm dims is the
+    # standard Pi0 path. Same flag name as LeRobotRobotwinCamDataConfig but
+    # the mask is different (single-arm + base + control_mode layout).
+    use_delta_joint_actions: bool = False
+    default_prompt: str | None = None
+    include_cam_extrinsics: bool = False
+    extrinsics_are_opencv: bool = False
+    include_right_agentview: bool = True
+    pi3x_targets_root: str | None = None
+    gt_point_targets_root: str | None = None
+    point_target_gt_ratio: float = 0.5
+    point_target_mix_seed: int = 0
+    point_target_mix_mode: Literal["sample", "dual_loss"] = "sample"
+    pi3x_cache_legacy_flip: bool = False
+    # Cam → cache-subdir mapping for point-target loaders. Left entry is the
+    # model-side cam key (matches `embed_image`'s cam_keys, i.e.
+    # `name.split("_0_rgb")[0]`); right entry is the on-disk subdir name
+    # under {pi3x,gt_point}_targets_224/<repo_id>/.
+    point_target_cams: tuple[tuple[str, str], ...] = (
+        ("base", "agent"),
+        ("left_wrist", "wrist"),
+        ("right_wrist", "right_wrist"),
+    )
+    pi3x_disabled_cams: tuple[str, ...] = ()
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_structure = {
+            "observation.images.robot0_agentview_left": "observation.images.robot0_agentview_left",
+            "observation.images.robot0_eye_in_hand": "observation.images.robot0_eye_in_hand",
+            "observation.state": "observation.state",
+            "action": "action",
+            "task": "task",
+        }
+        if self.include_right_agentview:
+            repack_structure["observation.images.robot0_agentview_right"] = (
+                "observation.images.robot0_agentview_right"
+            )
+        if self.include_cam_extrinsics:
+            cams = ["agentview_left", "eye_in_hand"]
+            if self.include_right_agentview:
+                cams.append("agentview_right")
+            for cam in cams:
+                repack_structure[f"observation.{cam}_extrinsic"] = f"observation.{cam}_extrinsic"
+                repack_structure[f"observation.{cam}_intrinsic"] = f"observation.{cam}_intrinsic"
+        if self.pi3x_targets_root is not None or self.gt_point_targets_root is not None:
+            repack_structure["episode_index"] = "episode_index"
+            repack_structure["frame_index"] = "frame_index"
+
+        repack_inputs = [_transforms.RepackTransform(repack_structure)]
+        if self.pi3x_targets_root is not None and self.gt_point_targets_root is not None:
+            if self.point_target_mix_mode == "sample":
+                repack_inputs.append(
+                    libero_policy.MixedPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_ratio=self.point_target_gt_ratio,
+                        seed=self.point_target_mix_seed,
+                        cam_to_npz_subdir=self.point_target_cams,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                    )
+                )
+            elif self.point_target_mix_mode == "dual_loss":
+                repack_inputs.append(
+                    libero_policy.DualPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_weight=self.point_target_gt_ratio,
+                        cam_to_npz_subdir=self.point_target_cams,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                        pi3x_disabled_cams=self.pi3x_disabled_cams,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported point_target_mix_mode={self.point_target_mix_mode!r}")
+        elif self.pi3x_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.Pi3xLiberoTargetLoader(
+                    root=self.pi3x_targets_root,
+                    cam_to_npz_subdir=self.point_target_cams,
+                    pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                )
+            )
+        elif self.gt_point_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.MixedPointTargetLoader(
+                    pi3x_root=self.gt_point_targets_root,
+                    gt_root=self.gt_point_targets_root,
+                    gt_ratio=1.0,
+                    seed=self.point_target_mix_seed,
+                    cam_to_npz_subdir=self.point_target_cams,
+                )
+            )
+        repack_transform = _transforms.Group(inputs=repack_inputs)
+
+        data_transforms = _transforms.Group(
+            inputs=[
+                robocasa_policy.RobocasaCamInputs(
+                    model_type=model_config.model_type,
+                    extrinsics_are_opencv=self.extrinsics_are_opencv,
+                )
+            ],
+            outputs=[robocasa_policy.RobocasaOutputs()],
+        )
+        if self.use_delta_joint_actions:
+            # Action layout (12-d): [base_motion(4), control_mode(1), eef_pos(3),
+            # eef_rot(3), gripper(1)]. We only delta-ify eef_pos+eef_rot (dims
+            # 5..10); base_motion + control_mode + gripper stay absolute.
+            delta_action_mask = _transforms.make_bool_mask(-5, 6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class LeRobotLiberoDataConfig(DataConfigFactory):
     """
     This config is used to configure transforms that are applied at various parts of the data pipeline.
@@ -290,6 +691,25 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
     extra_delta_transform: bool = False
     include_cam_extrinsics: bool = False
+    # When set, attach a Pi3xLiberoTargetLoader after the repack so the auxiliary
+    # point head can be supervised with cached patch-resolution Pi3X targets at
+    # `{root}/{cam}/episode_NNNNNN.npz`.
+    pi3x_targets_root: str | None = None
+    # Optional simulator-GT point target cache. When set together with
+    # `pi3x_targets_root`, use either a deterministic per-sample mix of GT and Pi3X
+    # (`point_target_mix_mode="sample"`) or the best-practice dual loss
+    # alpha * L(pred, GT) + (1-alpha) * L(pred, Pi3X)
+    # (`point_target_mix_mode="dual_loss"`).
+    gt_point_targets_root: str | None = None
+    point_target_gt_ratio: float = 0.5
+    point_target_mix_seed: int = 0
+    point_target_mix_mode: Literal["sample", "dual_loss"] = "sample"
+    # Set to True when consuming a Pi3X cache produced before the
+    # `cache_pi3x_targets._prep_images` orientation fix. Applies a 180-degree
+    # spatial flip to Pi3X-loaded views (only) at load time so they line up with
+    # the parquet-orientation image the model trains on. Leave False for caches
+    # generated with the fixed script.
+    pi3x_cache_legacy_flip: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -314,10 +734,56 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
                 {
                     "observation/agent_extrinsic": "agent_extrinsic",
                     "observation/wrist_extrinsic": "wrist_extrinsic",
+                    "observation/agent_intrinsic": "agent_intrinsic",
+                    "observation/wrist_intrinsic": "wrist_intrinsic",
                 }
             )
+        if self.pi3x_targets_root is not None or self.gt_point_targets_root is not None:
+            # Carry LeRobot row indices through the repack so Pi3xLiberoTargetLoader
+            # can look up cached teacher targets per (episode, frame).
+            repack_structure["episode_index"] = "episode_index"
+            repack_structure["frame_index"] = "frame_index"
 
-        repack_transform = _transforms.Group(inputs=[_transforms.RepackTransform(repack_structure)])
+        repack_inputs = [_transforms.RepackTransform(repack_structure)]
+        if self.pi3x_targets_root is not None and self.gt_point_targets_root is not None:
+            if self.point_target_mix_mode == "sample":
+                repack_inputs.append(
+                    libero_policy.MixedPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_ratio=self.point_target_gt_ratio,
+                        seed=self.point_target_mix_seed,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                    )
+                )
+            elif self.point_target_mix_mode == "dual_loss":
+                repack_inputs.append(
+                    libero_policy.DualPointTargetLoader(
+                        pi3x_root=self.pi3x_targets_root,
+                        gt_root=self.gt_point_targets_root,
+                        gt_weight=self.point_target_gt_ratio,
+                        pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported point_target_mix_mode={self.point_target_mix_mode!r}")
+        elif self.pi3x_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.Pi3xLiberoTargetLoader(
+                    root=self.pi3x_targets_root,
+                    pi3x_legacy_flip=self.pi3x_cache_legacy_flip,
+                )
+            )
+        elif self.gt_point_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.MixedPointTargetLoader(
+                    pi3x_root=self.gt_point_targets_root,
+                    gt_root=self.gt_point_targets_root,
+                    gt_ratio=1.0,
+                    seed=self.point_target_mix_seed,
+                )
+            )
+        repack_transform = _transforms.Group(inputs=repack_inputs)
 
         # The data transforms are applied to the data coming from the dataset *and* during inference.
         # Below, we define the transforms for data going into the model (``inputs``) and the transforms
@@ -359,6 +825,93 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotRealRobotUR5DataConfig(DataConfigFactory):
+    # Absolute UR5 joint targets should be converted to deltas while keeping the
+    # gripper absolute.
+    use_delta_joint_actions: bool = True
+    # If provided, inject this prompt when dataset/inference inputs do not
+    # already contain one.
+    default_prompt: str | None = None
+    # Local on-disk root of the LeRobot-format dataset.
+    local_dataset_root: str = os.environ.get(
+        "DATASET_DIR",
+        f"/scratch/{os.environ.get('USER', 'yp2841')}/real_robot_data/ur5_lab_test_tube_camera_shifts",
+    )
+    # Real-robot videos default to pyav on Torch because torchcodec depends on
+    # system FFmpeg shared libraries that are often unavailable on the cluster.
+    video_backend: str = os.environ.get("LEROBOT_VIDEO_BACKEND", "pyav")
+    # Which third-person camera stream to use as the baseline "base" image.
+    base_camera_key: str = "observation.images.context_left_rgb"
+    # Which wrist camera stream to use as the baseline wrist image.
+    wrist_camera_key: str = "observation.images.wrist_right_rgb"
+    # Optional cached GT/Pi3X-style point targets keyed by episode/frame.
+    pi3x_targets_root: str | None = None
+    # Optional predecoded array cache. Defaults to an env var so baseline logic
+    # is unchanged unless the cache path is explicitly provided.
+    predecoded_video_cache_root: str | None = dataclasses.field(
+        default_factory=lambda: os.environ.get("OPENPI_UR5_PREDECODED_CACHE_DIR")
+    )
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_structure = {
+            "observation/base_image": self.base_camera_key,
+            "observation/wrist_image": self.wrist_camera_key,
+            "observation/state": "observation.state",
+            "actions": "action",
+            "prompt": "prompt",
+        }
+        if self.pi3x_targets_root is not None:
+            repack_structure["episode_index"] = "episode_index"
+            repack_structure["frame_index"] = "frame_index"
+
+        repack_inputs = [_transforms.RepackTransform(repack_structure)]
+        if self.pi3x_targets_root is not None:
+            repack_inputs.append(
+                libero_policy.Pi3xLiberoTargetLoader(
+                    root=self.pi3x_targets_root,
+                    cam_to_npz_subdir=(
+                        ("base", "agent"),
+                        ("left_wrist", "right_wrist"),
+                    ),
+                )
+            )
+        repack_transform = _transforms.Group(inputs=repack_inputs)
+
+        data_transforms = _transforms.Group(
+            inputs=[real_robot_policy.RealRobotUR5Inputs(model_type=model_config.model_type)],
+            outputs=[real_robot_policy.RealRobotUR5Outputs()],
+        )
+        if self.use_delta_joint_actions:
+            delta_action_mask = _transforms.make_bool_mask(6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            local_dataset_root=self.local_dataset_root,
+            video_backend=self.video_backend,
+            selected_video_keys=(
+                self.base_camera_key,
+                self.wrist_camera_key,
+            ),
+            predecoded_video_cache_root=(
+                str(pathlib.Path(self.predecoded_video_cache_root).expanduser().resolve())
+                if self.predecoded_video_cache_root
+                else None
+            ),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
         )
 
 
@@ -498,6 +1051,12 @@ class TrainConfig:
 
     # Specifies which weights should be frozen.
     freeze_filter: tyro.conf.Suppress[Filter] = dataclasses.field(default_factory=nnx.Nothing)
+
+    # PyTorch-only: substring prefixes of parameter names that should remain
+    # trainable; everything else is frozen via `requires_grad_(False)`. Used to
+    # implement the Stage 1 freeze-backbone curriculum without an env var.
+    # The `OPENPI_TRAINABLE_PREFIXES` env var still overrides this when set.
+    trainable_prefixes: tuple[str, ...] = ()
 
     # Determines the data to be trained on.
     data: DataConfigFactory = dataclasses.field(default_factory=FakeDataConfig)
@@ -649,20 +1208,6 @@ _CONFIGS = [
     ),
     # ---------- add new config for libero_cam  ----------
     TrainConfig(
-        name="pi0_libero_cam_abs",
-        model=pi0_config.Pi0Config(pose_enc_type="abs"),  # -------- add here  --------
-        data=LeRobotLiberoDataConfig(
-            repo_id=f"{HF_NAME}/libero_cam_abs",
-            base_config=DataConfig(prompt_from_task=True),
-            extra_delta_transform=False,  # --------------------- I have changed it here ---------------------
-            include_cam_extrinsics=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=30_000,
-    ),
-    
-    # ---------- add new config for libero_cam  ----------
-    TrainConfig(
         name="pi0_libero_cam",
         model=pi0_config.Pi0Config(pose_enc_type="null"),  # -------- add here  --------
         data=LeRobotLiberoDataConfig(
@@ -672,6 +1217,1910 @@ _CONFIGS = [
             include_cam_extrinsics=True,
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_full_finetune",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="absolute_pose",
+            cross_view=cross_view_config.CrossViewFusionConfig(type="simple"),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_full_finetune_standard",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="absolute_pose",
+            cross_view=cross_view_config.CrossViewFusionConfig(type="standard"),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Camera-aware pi0 (pi3x pattern): ViewEmbedding + Ray Embedding (intrinsics)
+    # + PRoPE (extrinsics) on top of the standard CrossViewFusion with aa_order="fg".
+    # aa_order="fg" exposes a single global block, so prope_layer_idx=(0,) injects
+    # one PRoPEBlock after it. New modules (cross_view_fusion, ray_embed,
+    # view_embedding, pose_inject_blocks) train from scratch; backbone stays
+    # warm-started from pi0_base.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Architecture ablation A5: pi0_libero_cam_pytorch_prope_ray_view with
+    # ray_enc_type=False (drop the per-pixel ray embedding). PRoPE + standard
+    # cross-view fusion stay on; no distillation. Isolates the contribution of
+    # the ray embedding alone vs. PRoPE + cross-view fusion.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_view",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Architecture ablation A6: pi0_libero_cam_pytorch_prope_ray_view with PRoPE
+    # disabled (pose_enc_type="null", prope_layer_idx=()). Ray embedding +
+    # standard cross-view fusion (with 2D RoPE) stay on; no distillation.
+    # Isolates the contribution of PRoPE alone vs. ray + cross-view fusion.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_ray_view",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(),
+            ),
+            disable_geometric_augs=True,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Same backbone + distillation as `_distill`, but the AuxPointHead emits at the
+    # full 224x224 resolution via a Pi3X-style ConvHead upsampler. Pair with a cache
+    # generated by `cache_pi3x_targets.py --output-resolution 224` (~52 GB on disk).
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Two-stage curriculum for the full-res Pi3X distillation recipe.
+    #
+    # Stage 1 (5k steps): aux-dominant warmup. action_loss_weight=0.1 keeps the
+    # action heads warming up; aux_point_head.loss_weight=1.0 is the primary signal
+    # that shapes cross_view_fusion / ray_embed / aux_point_head. Init from
+    # pi0_base.
+    #
+    # Stage 2 (30k steps): action-dominant fine-tune. action_loss_weight=1.0 takes
+    # over; aux remains as a regularizer at loss_weight=0.05. Init from Stage 1's
+    # final checkpoint via `pytorch_weight_path` (set manually before launch).
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        # Stage 1 trains ONLY the genuinely-new modules under aux dominance. The
+        # pi0_base backbone (paligemma + gemma_expert) AND the pretrained action
+        # heads (state_proj, action_in_proj, action_out_proj, action_time_mlp_*)
+        # all stay at their pi0_base values. The small `action_loss_weight=0.1`
+        # term still propagates gradient back through the frozen action+expert
+        # path into `cross_view_fusion`, giving it a hint of its eventual
+        # cross-view-fusion job during Stage 1 -- weights that stay frozen
+        # don't update, but gradient still flows. Stage 2 omits this list
+        # entirely -> full unfreeze.
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 1 variant that warm-starts `ray_embed` from Pi3X's pretrained
+    # `ray_embed.proj` weights (first 1024 of 1152 output channels copied at
+    # full scale; remaining 128 stay zero). Run `scripts/dump_pi3x_ray_embed.py`
+    # once before launching to produce the .pt file at the path below.
+    # Stage 2 unchanged: just point its `--pytorch_weight_path` at this Stage 1's
+    # final ckpt; the trained ray_embed travels with it.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1_pi3xray",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            # Shipped in-repo at assets/pi3x_init/ray_embed.pt (~1.6 MB).
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 1 variant aligned with the deeper fgfg Stage 2 recipe. This keeps
+    # the Stage 1 loss curriculum / trainable-prefix freeze, but matches
+    # Stage 2's cross-view topology up front so the full fusion stack can be
+    # pretrained under aux dominance before the action-dominant fine-tune.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1_fgfg_pi3xray",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 1 mixed-target variant: same fgfg + Pi3X ray-init architecture, but
+    # the auxiliary point target is selected per sample from 50% simulator-GT
+    # cache and 50% Pi3X cache.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1_gtmix",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_object_cam_v3_aligned"),
+            point_target_gt_ratio=0.5,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 1 best-practice dual-loss variant: keep GT and Pi3X targets separate
+    # and optimize alpha * L(pred, GT) + (1-alpha) * L(pred, Pi3X), with each loss
+    # doing its own Pi3X-style scale alignment.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1_gtdual",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_object_cam_v3_aligned"),
+            point_target_gt_ratio=0.5,
+            point_target_mix_mode="dual_loss",
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        # IMPORTANT: replace this with the actual Stage 1 final checkpoint path before
+        # launching Stage 2, e.g.:
+        #   "/path/to/openpi/checkpoints/.../<exp_name>_s1/5000"
+        # Override from the CLI with `--pytorch_weight_path <path>`.
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Capacity-matched, no-geometry/no-teacher control for the main G3VLA
+    # architecture. At inference it has exactly the same added parameter count:
+    # the main fg + PRoPE stack (frame + global + pose-inject blocks) is replaced
+    # by fgg (frame + two ordinary global blocks), whose block shapes and parameter
+    # counts are identical. The ray PatchEmbed is retained but sees only a fixed
+    # normalized 2D grid rather than K^{-1}p. No K/T, Pi3X/GT cache, PRoPE, or
+    # auxiliary point head is used. Stage 1 warms only the matched added modules
+    # from action labels; Stage 2 then fine-tunes the full policy.
+    TrainConfig(
+        name="pi0_libero_capacity_matched_nogeom_4suite_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            ray_input_mode="fixed_2d",
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgg",
+                prope_layer_idx=(),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_capacity_matched_nogeom_4suite_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            ray_input_mode="fixed_2d",
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgg",
+                prope_layer_idx=(),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_cam_v2_aligned"),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_cam_v2_aligned"),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # GT-scale-aligned Pi3X ("gtscale"): the Pi3X teacher with its per-(cam,frame)
+    # log-depth offset corrected to the metric GT scale (built by
+    # scripts/cache_pi3x_gtscale_targets.py). It is a Pi3X-format cache, so it goes
+    # through pi3x_targets_root / the single-teacher Pi3xLiberoTargetLoader path with
+    # legacy_conf_mse — the direct log-z MSE that actually supervises the baked-in
+    # metric scale (do NOT switch to pi3x_local_pointmap, whose self scale-align
+    # would cancel it). Identical to the pi3x stage1/stage2 recipe except the cache
+    # root. Isolates how much of GT-only's edge over Pi3X is pure depth-scale.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1_gtscale",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2_gtscale"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2_gtscale",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2_gtscale"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_1stage",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # --- Ablations on top of the 4-suite camera-aware recipe -----------------
+    # All three ablation pairs below share the data / schedule / cache layout
+    # with `pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage{1,2}`
+    # so results are directly comparable. Only the camera-aware feature surface
+    # (backbone, ray_embed, PRoPE) differs.
+    #
+    # Ablation 1: Pi0.5 backbone (pi05=True) instead of Pi0 -- camera-aware
+    # stack (PRoPE + ray_embed + cross-view fusion + aux point head) is left
+    # ON. Stage 1 loads pi05_base; Stage 2 should be launched with
+    # --pytorch_weight_path pointing at the final Stage 1 checkpoint.
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1_gtonly",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_cam_v2_aligned"),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2_gtonly",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_cam_v2_aligned"),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    # Baseline for Ablation 1: pi0.5 backbone, single-stage full finetune,
+    # geometry stack OFF. Apples-to-apples comparison against
+    # `pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2`:
+    # same data (libero_cam_v2), same trainer (PyTorch), same step count
+    # (30k), same assets — only the camera-aware modules are removed.
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_full_finetune",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    # Pi0.5 camera-aware recipe with the official pi05_libero training
+    # hyperparameters. The camera-aware stack is still trained in two stages:
+    # stage 1 warms up only the newly added geometry modules, while stage 2
+    # fine-tunes the full model from the stage 1 checkpoint.
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1_officialhp",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2_officialhp",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        batch_size=256,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=10_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        ema_decay=0.999,
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    # Same Pi0.5 camera-aware 4-suite recipe as above, but enables the PyTorch
+    # train-time base-camera geometric augmentation path. This is a small
+    # pixel-space perturbation (5% crop + +/-5 degree rotation) with intrinsics
+    # updated; it is not a simulator-rendered camera viewpoint shift.
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage1_smallaug",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=False,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_stage2_smallaug",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=False,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    # Ablation 2: turn OFF ray_embed (ray_enc_type=False) -- keep PRoPE,
+    # cross-view fusion, and the auxiliary point head. Camera extrinsics are
+    # still needed by PRoPE so `include_cam_extrinsics=True` stays. The
+    # `ray_embed` prefix is dropped from `trainable_prefixes` because the
+    # module is not constructed when `ray_enc_type=False`.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_view_distill_fullres_4suite_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_view_distill_fullres_4suite_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Ablation 3: turn OFF PRoPE -- keep ray_embed, cross-view fusion, and
+    # the auxiliary point head. Both `pose_enc_type="null"` AND
+    # `prope_layer_idx=()` are required: the cross-view PRoPE block is only
+    # inserted when `pose_enc_type == "prope"`, but clearing
+    # `prope_layer_idx` keeps the intent explicit.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_ray_view_distill_fullres_4suite_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_ray_view_distill_fullres_4suite_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Ablation 4: remove the cross-view fusion stack. PRoPE lives inside that
+    # stack, so pose_enc_type must also be "null"; the intrinsic ray embedding
+    # and per-view auxiliary point supervision remain enabled. Stage 1 trains
+    # only those two remaining geometry modules before the same Stage-2 full
+    # finetuning schedule used by the main model.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_ray_distill_fullres_4suite_nocross_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_ray_distill_fullres_4suite_nocross_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_cam_v2"),
+            pi3x_cache_legacy_flip=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Stage 2 variant with a deeper cross-view fusion: aa_order="fgfg" (two
+    # frame-global pairs) and PRoPE injected after BOTH global blocks
+    # (prope_layer_idx=(0, 1)). Everything else mirrors
+    # `_prope_ray_view_distill_fullres_stage2`.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage2_fgfg",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+            # Warm-start ray_embed from Pi3X weights (same as the stage1_pi3xray variant).
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+        ),
+        # As with the base stage2 recipe, override --pytorch_weight_path with the
+        # actual Stage 1 checkpoint at launch time.
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Stage 2 counterpart for the 50/50 simulator-GT + Pi3X mixed target recipe.
+    # Override --pytorch_weight_path with the final Stage 1 gtmix checkpoint.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage2_gtmix",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_object_cam_v3_aligned"),
+            point_target_gt_ratio=0.5,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Stage 2 counterpart for the best-practice dual-loss recipe. Override
+    # --pytorch_weight_path with the final Stage 1 gtdual checkpoint.
+    TrainConfig(
+        name="pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage2_gtdual",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(LOCAL_OPENPI_CACHE / "pi3x_targets_224" / "libero_object_cam_v3"),
+            pi3x_cache_legacy_flip=True,
+            gt_point_targets_root=str(LOCAL_OPENPI_CACHE / "gt_point_targets_224" / "libero_object_cam_v3_aligned"),
+            point_target_gt_ratio=0.5,
+            point_target_mix_mode="dual_loss",
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Baseline counterpart to `_prope_ray_view_distill_fullres_stage2`. Mirrors
+    # the same `Pi0Config` field surface and the same training schedule, but
+    # every camera-aware / Pi3X knob is set to its off/default value, geometric
+    # augs are off, and camera extrinsics are NOT passed through. Use this as
+    # the A/B baseline when ablating the new architecture against Stage 2.
+    TrainConfig(
+        name="pi0_libero_4suite_pytorch_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_cam_v2",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_cam_v2",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_object_pytorch_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero_object_cam_v3",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero_object_cam_v3",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    # Real-robot UR5 baseline. This intentionally uses its own DataConfig
+    # factory so local-dataset quirks do not leak into LIBERO or RoboTwin.
+    TrainConfig(
+        name="pi0_ur5_real_robot_pytorch_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_ur5_real_robot_pytorch_baseline",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi05_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_ur5_real_robot_pytorch_cross_attn_fg_distill_stage1_hard",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            pi3x_targets_root=_get_pi3x_targets_root("ur5_lab_test_tube_camera_shifts", resolution=224),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_ur5_real_robot_pytorch_cross_attn_fg_distill_stage2_hard",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            pi3x_targets_root=_get_pi3x_targets_root("ur5_lab_test_tube_camera_shifts", resolution=224),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi05_ur5_real_robot_pytorch_cross_attn_fg_distill_stage1_hard",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi05_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            pi3x_targets_root=_get_pi3x_targets_root("ur5_lab_test_tube_camera_shifts", resolution=224),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_ur5_real_robot_pytorch_cross_attn_fg_distill_stage2_hard",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRealRobotUR5DataConfig(
+            repo_id="ur5_lab_test_tube_camera_shifts",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi05_ur5_real_robot"),
+                asset_id="ur5_lab_test_tube_camera_shifts",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            pi3x_targets_root=_get_pi3x_targets_root("ur5_lab_test_tube_camera_shifts", resolution=224),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
         num_train_steps=30_000,
     ),
     #
@@ -706,6 +3155,22 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_libero_pytorch_full_finetune",
+        model=pi0_config.Pi0Config(),
+        data=LeRobotLiberoDataConfig(
+            repo_id=f"{HF_NAME}/libero",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id=f"{HF_NAME}/libero",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=False,
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
         num_train_steps=30_000,
     ),
     TrainConfig(
@@ -963,6 +3428,744 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=20_000,
     ),
+    TrainConfig(
+        name="pi0_robotwin",
+        model=pi0_config.Pi0Config(),
+        data=LeRobotRobotwinDataConfig(
+            repo_id="lerobot/robotwin_unified",
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        assets_base_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=30_000,
+        batch_size=32,
+    ),
+    # ---------- RoboTwin2.0 cam-aware + Pi3X mixed-GT distillation ----------
+    # Bare cam-aware variant (PRoPE + ray encoder, fgfg cross-view fusion). 3-cam
+    # bimanual aloha-agilex setup. No distillation. Use as the smoke / A-B sanity
+    # config before kicking off the two-stage distillation chain.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # ---------- Vanilla Pi3X-only distillation (mirrors LIBERO base recipe) ----------
+    # Stage 1 (5k): Pi3X-only point-head distillation. Single-block cross-view fusion
+    # (aa_order="fg", prope on layer 0). Backbone frozen. Same numbers as
+    # `pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage1`.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 2 (30k): unfreeze; action_loss_weight=1.0, aux_point_head.loss_weight=0.05.
+    # Same fg/prope_layer=(0,) shape as Stage 1. Warm-start from Stage 1 final ckpt
+    # via `--pytorch_weight_path`. Same numbers as
+    # `pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_stage2`.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # ---------- Cam-aware no-distillation ablation ----------
+    # Same single-block fg PRoPE/ray/cross-view shape as the Pi3X-only stage1/2
+    # recipe, but with the auxiliary point-head distillation loss disabled. This
+    # isolates whether the negative transfer comes from the geometry architecture
+    # itself or from forcing the new modules to match Pi3X targets.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_nodistill_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_nodistill_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # ---------- Pi3X + simulator-GT mixed dual-loss variant (deeper fgfg fusion) ----------
+    # Stage 1 (5k): freeze backbone; train only cross_view_fusion + ray_embed +
+    # aux_point_head with dual-loss alpha*L(GT) + (1-alpha)*L(Pi3X), alpha=0.5,
+    # action_loss_weight=0.1.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage1_gtdual",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+            point_target_gt_ratio=0.5,
+            point_target_mix_mode="dual_loss",
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 2 (30k): unfreeze; action_loss_weight=1.0, aux_point_head.loss_weight=0.05,
+    # warm-start from Stage 1 final ckpt via --pytorch_weight_path.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage2_gtdual",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+            point_target_gt_ratio=0.5,
+            point_target_mix_mode="dual_loss",
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # GT-only counterpart of `..._stage1_gtdual`: Sapien-GT supervises all three
+    # views (agent, wrist, right_wrist) with no Pi3X teacher. Drops `pi3x_targets_root`
+    # so LeRobotRobotwinCamDataConfig.create routes through the `elif self.gt_point_targets_root
+    # is not None` branch — a MixedPointTargetLoader with gt_ratio=1.0 (effectively GT-only).
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage1_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 2 (30k) GT-only: unfreeze; action_loss_weight=1.0,
+    # aux_point_head.loss_weight=0.05. Warm-start from stage1_gtonly final ckpt
+    # via --pytorch_weight_path.
+    TrainConfig(
+        name="pi0_robotwin_cam_prope_ray_view_distill_fullres_stage2_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # A/B baseline counterpart: pose_enc=null, ray_enc off, no cross-view fusion,
+    # no point head, no extrinsics fed in. Same action schedule as stage 2.
+    TrainConfig(
+        name="pi0_robotwin_cam_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # Pi0.5 RoboTwin counterparts. These keep the RoboTwin data, augmentation,
+    # point-target, and two-stage schedules aligned with the Pi0 recipes above;
+    # only the backbone/base checkpoint changes to pi05_base.
+    TrainConfig(
+        name="pi05_robotwin_cam_prope_ray_view_distill_fullres_stage1",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_prope_ray_view_distill_fullres_stage2",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_prope_ray_view_distill_fullres_stage1_gtonly",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_prope_ray_view_distill_fullres_stage2_gtonly",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fgfg",
+                prope_layer_idx=(0, 1),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            gt_point_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/gt_point_targets_224/robotwin_beat_block_hammer_demo_clean_camaware_50"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_baseline",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robotwin/beat_block_hammer_demo_clean_camaware_50",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_spatial_forcing",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robodojo/insert_tubes_mv_100",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robodojo/insert_tubes_mv_100",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=False,
+            pi3x_targets_root=str(
+                LOCAL_GEO_ROOT / ".cache/openpi/pi3x_targets_224/robodojo_insert_tubes_mv_100"
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    TrainConfig(
+        name="pi05_robotwin_cam_plucker_ray",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            discrete_state_input=False,
+            pose_enc_type="null",
+            ray_enc_type=True,
+            ray_input_mode="plucker",
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobotwinCamDataConfig(
+            repo_id="robodojo/insert_tubes_mv_100",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robodojo/insert_tubes_mv_100",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi05_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
     #
     # Debugging configs.
     #
@@ -997,6 +4200,367 @@ _CONFIGS = [
         overwrite=True,
         exp_name="debug_pi05",
         wandb_enabled=False,
+    ),
+    #
+    # RoboCasa365 (PandaOmron, single-arm Franka + mobile base) — cam-aware Pi3X
+    # distillation recipes. Action layout (12-d):
+    #     [base_motion(4), control_mode(1), eef_pos(3), eef_rot(3), gripper(1)]
+    # For the first atomic PnP/OpenDrawer sweep we leave use_delta_joint_actions
+    # at the default (False) so the model predicts the absolute eef target
+    # already stored in the LeRobot row. Flip to True once we confirm the
+    # absolute-target path trains.
+    #
+    # Stage 1: train only new geometry / distillation modules; warm-start
+    # ray_embed from the Pi3X-init weights; 5k steps.
+    TrainConfig(
+        name="pi0_robocasa365_cam_prope_ray_view_distill_fullres_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa365/OpenDrawer_target_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robocasa365/OpenDrawer_target_human_camaware",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robocasa365_OpenDrawer_target_human_camaware"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    # Stage 2: unfreeze full policy; restore action_loss_weight=1.0; keep aux
+    # geometry loss as a weak regularizer at 0.05; 30k steps; warm-start from
+    # stage1 final checkpoint via --pytorch_weight_path on the launcher.
+    TrainConfig(
+        name="pi0_robocasa365_cam_prope_ray_view_distill_fullres_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                output_resolution=224,
+            ),
+            ray_embed_pi3x_init_path=str(
+                pathlib.Path(__file__).resolve().parents[3] / "assets" / "pi3x_init" / "ray_embed.pt"
+            ),
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa365/OpenDrawer_target_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robocasa365/OpenDrawer_target_human_camaware",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=True,
+            pi3x_targets_root=str(
+                pathlib.Path(
+                    "~/.cache/openpi/pi3x_targets_224/robocasa365_OpenDrawer_target_human_camaware"
+                ).expanduser()
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    # A/B baseline: pose_enc=null, ray_enc off, no cross-view fusion, no point
+    # head, no extrinsics. Same action schedule as stage 2. Used for the
+    # apples-to-apples Pi0 vs Pi0+cam-aware comparison.
+    TrainConfig(
+        name="pi0_robocasa365_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa365/OpenDrawer_target_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(LOCAL_GEO_ROOT / "pi0_libero"),
+                asset_id="robocasa365/OpenDrawer_target_human_camaware",
+            ),
+            base_config=DataConfig(prompt_from_task=True),
+            include_cam_extrinsics=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
+    ),
+    #
+    # RoboCasa v0 / human50 24-task bundle, using the same full-resolution
+    # Pi3X-only distillation recipe as
+    # `pi0_libero_cam_pytorch_prope_ray_view_distill_fullres_4suite_{stage1,stage2}`.
+    # The bundle has only agentview_left + eye_in_hand, so right_wrist is padded.
+    TrainConfig(
+        name="pi0_robocasa24_all24_cam_prope_ray_view_distill_fullres_stage1",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa24/all24_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(ROBOCASA24_ASSETS_DIR),
+                asset_id="robocasa24/all24_human_camaware",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_dataset_root=str(ROBOCASA24_LEROBOT_ROOT),
+            ),
+            include_cam_extrinsics=True,
+            include_right_agentview=False,
+            pi3x_targets_root=str(ROBOCASA24_PI3X_TARGETS_ROOT),
+            point_target_cams=(
+                ("base", "base"),
+                ("left_wrist", "wrist"),
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_robocasa24_all24_cam_prope_ray_view_distill_fullres_stage2",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa24/all24_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(ROBOCASA24_ASSETS_DIR),
+                asset_id="robocasa24/all24_human_camaware",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_dataset_root=str(ROBOCASA24_LEROBOT_ROOT),
+            ),
+            include_cam_extrinsics=True,
+            include_right_agentview=False,
+            pi3x_targets_root=str(ROBOCASA24_PI3X_TARGETS_ROOT),
+            point_target_cams=(
+                ("base", "base"),
+                ("left_wrist", "wrist"),
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_robocasa24_all24_cam_prope_ray_view_distill_fullres_stage1_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=0.1,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=1.0,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa24/all24_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(ROBOCASA24_ASSETS_DIR),
+                asset_id="robocasa24/all24_human_camaware",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_dataset_root=str(ROBOCASA24_LEROBOT_ROOT),
+            ),
+            include_cam_extrinsics=True,
+            include_right_agentview=False,
+            gt_point_targets_root=str(ROBOCASA24_GT_TARGETS_ROOT),
+            point_target_cams=(
+                ("base", "base"),
+                ("left_wrist", "wrist"),
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=5_000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=2.5e-5,
+            decay_steps=5_000,
+            decay_lr=2.5e-6,
+        ),
+        trainable_prefixes=(
+            "cross_view_fusion",
+            "ray_embed",
+            "aux_point_head",
+        ),
+    ),
+    TrainConfig(
+        name="pi0_robocasa24_all24_cam_prope_ray_view_distill_fullres_stage2_gtonly",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="prope",
+            ray_enc_type=True,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(
+                type="standard",
+                aa_order="fg",
+                prope_layer_idx=(0,),
+            ),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(
+                enabled=True,
+                loss_weight=0.05,
+                loss_type="legacy_conf_mse",
+                legacy_conf_threshold=0.1,
+                output_resolution=224,
+            ),
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa24/all24_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(ROBOCASA24_ASSETS_DIR),
+                asset_id="robocasa24/all24_human_camaware",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_dataset_root=str(ROBOCASA24_LEROBOT_ROOT),
+            ),
+            include_cam_extrinsics=True,
+            include_right_agentview=False,
+            gt_point_targets_root=str(ROBOCASA24_GT_TARGETS_ROOT),
+            point_target_cams=(
+                ("base", "base"),
+                ("left_wrist", "wrist"),
+            ),
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="pi0_robocasa24_all24_baseline",
+        model=pi0_config.Pi0Config(
+            pose_enc_type="null",
+            ray_enc_type=False,
+            view_enc_type=False,
+            cross_view=cross_view_config.CrossViewFusionConfig(type="none"),
+            disable_geometric_augs=True,
+            action_loss_weight=1.0,
+            aux_point_head=point_head_config.AuxPointHeadConfig(enabled=False),
+            ray_embed_pi3x_init_path=None,
+            ray_embed_pi3x_init_scale=1.0,
+        ),
+        data=LeRobotRobocasaCamDataConfig(
+            repo_id="robocasa24/all24_human_camaware",
+            assets=AssetsConfig(
+                assets_dir=str(ROBOCASA24_ASSETS_DIR),
+                asset_id="robocasa24/all24_human_camaware",
+            ),
+            base_config=DataConfig(
+                prompt_from_task=True,
+                local_dataset_root=str(ROBOCASA24_LEROBOT_ROOT),
+            ),
+            include_cam_extrinsics=False,
+            include_right_agentview=False,
+        ),
+        pytorch_weight_path=str(LOCAL_GEO_ROOT / "pi0_base"),
+        num_train_steps=30_000,
+        batch_size=8,
     ),
     # RoboArena & PolaRiS configs.
     *roboarena_config.get_roboarena_configs(),

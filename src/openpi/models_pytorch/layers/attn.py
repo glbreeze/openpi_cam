@@ -1,11 +1,7 @@
-
-import logging
-import os
-import warnings
-
 from torch import Tensor
 from torch import nn
 import torch.nn.functional as F
+
 
 class Attention(nn.Module):
     def __init__(
@@ -16,13 +12,15 @@ class Attention(nn.Module):
         proj_bias: bool = True,
         attn_drop: float = 0.0,
         proj_drop: float = 0.0,
-        norm_layer: nn.Module = nn.LayerNorm,
+        norm_layer: type[nn.Module] = nn.LayerNorm,
         qk_norm: bool = False,
-        fused_attn: bool = True,  # use F.scaled_dot_product_attention or not
+        fused_attn: bool = True,
         rope=None,
     ) -> None:
         super().__init__()
-        assert dim % num_heads == 0, "dim should be divisible by num_heads"
+        if dim % num_heads != 0:
+            raise ValueError("dim should be divisible by num_heads")
+
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.scale = self.head_dim**-0.5
@@ -37,31 +35,38 @@ class Attention(nn.Module):
         self.rope = rope
 
     def forward(self, x: Tensor, pos=None, attn_mask=None) -> Tensor:
-        B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        bsz, seq_len, dim = x.shape
+        qkv = self.qkv(x).reshape(bsz, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
 
         if self.rope is not None:
-            q = self.rope(q, pos) # [B*V, 8, 257, 144] / [B, 8, V*257, 144]
-            k = self.rope(k, pos) # [B*V, 8, 257, 144] / [B, 8, V*257, 144]
-        
-        mask = None
-        if attn_mask is not None: 
-            mask = ~ attn_mask # [B*V, 257] / [B, V*257]
-            mask = mask[:, None, None, :] # [B*V, 1, 1, 257] /  [B, 1, 1, V*257]
-            
+            q = self.rope(q, pos)
+            k = self.rope(k, pos)
+
+        allowed_mask = None
+        blocked_mask = None
+        if attn_mask is not None:
+            allowed_mask = (~attn_mask)[:, None, None, :]
+            blocked_mask = attn_mask[:, None, None, :]
+
         if self.fused_attn:
-            x = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=self.attn_drop.p if self.training else 0.0)
+            x = F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=allowed_mask,
+                dropout_p=self.attn_drop.p if self.training else 0.0,
+            )
         else:
             attn = (q @ k.transpose(-2, -1)) * self.scale
-            if mask is not None:
-                attn = attn.masked_fill(mask, float('-inf'))
+            if blocked_mask is not None:
+                attn = attn.masked_fill(blocked_mask, float("-inf"))
             attn = attn.softmax(dim=-1)
             attn = self.attn_drop(attn)
             x = attn @ v
 
-        x = x.transpose(1, 2).reshape(B, N, C)
+        x = x.transpose(1, 2).reshape(bsz, seq_len, dim)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x

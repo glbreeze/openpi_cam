@@ -1,16 +1,7 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-#
-# This source code is licensed under the Apache License, Version 2.0
-# found in the LICENSE file in the root directory of this source tree.
+from typing import Optional
 
-# References:
-#   https://github.com/facebookresearch/dino/blob/master/vision_transformer.py
-#   https://github.com/rwightman/pytorch-image-models/tree/master/timm/layers/mlp.py
-
-
-from typing import Callable, Optional
-
-from torch import Tensor, nn
+from torch import Tensor
+from torch import nn
 
 
 class Mlp(nn.Module):
@@ -19,7 +10,7 @@ class Mlp(nn.Module):
         in_features: int,
         hidden_features: Optional[int] = None,
         out_features: Optional[int] = None,
-        act_layer: Callable[..., nn.Module] = nn.GELU,
+        act_layer: type[nn.Module] = nn.GELU,
         drop: float = 0.0,
         bias: bool = True,
     ) -> None:
