@@ -7,6 +7,8 @@ The PyTorch recipes use one randomly selected external camera and the physical r
 | Recipe | Steps | Trainable parameters | Action / point loss weights |
 | --- | ---: | --- | --- |
 | `pi05_openarm_v1_baseline` | 30,000 | Full π₀.₅ | 1 / 0 |
+| `pi05_openarm_v1_spatial_forcing` | 30,000 | Full π₀.₅ and point head | 1 / 0.05 |
+| `pi05_openarm_v1_plucker_ray` | 30,000 | Full π₀.₅ and six-channel ray embedding | 1 / 0 |
 | `pi05_openarm_v1_g3vla_stage1` | 5,000 | Cross-view fusion including PRoPE, ray embedding, point head | 0.1 / 1 |
 | `pi05_openarm_v1_g3vla_stage2` | 30,000 | Full model | 1 / 0.05 |
 | `pi05_openarm_v1_noprope_stage1` | 5,000 | Cross-view fusion, ray embedding, point head | 0.1 / 1 |
@@ -16,7 +18,9 @@ The PyTorch recipes use one randomly selected external camera and the physical r
 
 Send `observation/base_image`, `observation/wrist_image`, `observation/state`, and `prompt` at inference. For geometry models also send `agent_intrinsic`, `agent_extrinsic`, `wrist_intrinsic`, and `wrist_extrinsic`. The physical right wrist occupies `left_wrist_0_rgb`. The third slot is black and masked, with no calibration or teacher target. Both teacher views follow the order [external, wrist].
 
-For training, use one LeRobot v3.0 root. Put the sidecar at `meta/calibration.npz` or set `OPENARM_CALIBRATION_PATH`. The baseline can run without calibration. Geometry training requires it. Use OpenCV camera-to-base transforms in metres. For N original rows and E episodes ordered by dataset start, supply the following arrays.
+Spatial Forcing trains on cached Pi3X targets and needs only RGB, state and prompt at inference. The teacher cache builder uses intrinsics. Once cached, the auxiliary loss uses only the targets and view masks. Plücker Ray needs both cameras' intrinsics and poses at training and inference. It uses the direction and moment in the robot base frame and needs no teacher cache. Both recipes start from `OPENPI_PI05_BASE_DIR` and disable geometric augmentation.
+
+For training, use one LeRobot v3.0 root. Put the sidecar at `meta/calibration.npz` or set `OPENARM_CALIBRATION_PATH`. Baseline and Spatial Forcing can run without calibration. Geometry training requires it. Use OpenCV camera-to-base transforms in metres. For N original rows and E episodes ordered by dataset start, supply the following arrays.
 
 - `T_<agent role>` has shape [E,4,4]. Repeat the pose for episodes from the same calibrated take. `T_wrist_right` has shape [N,4,4].
 - `K_<role>` describes original video pixels and has shape [3,3] or [E,3,3]. The wrist normally uses a single matrix. Optional `K_224_<role>` describes the letterboxed image.

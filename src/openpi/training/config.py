@@ -942,9 +942,14 @@ class LeRobotOpenArmV1DataConfig(DataConfigFactory):
             raise ValueError("OpenArm v1 requires at least one AgentView")
         root = self.local_dataset_root or os.getenv("OPENARM_DATASET_DIR") or os.getenv("DATASET_DIR")
         calibration = self.calibration_path or os.getenv("OPENARM_CALIBRATION_PATH")
+        # Cached Pi3X labels need no camera inputs. Calibrated rays do, even with null pose encoding.
+        needs_geometry = isinstance(model_config, pi0_config.Pi0Config) and (
+            model_config.pose_enc_type != "null"
+            or (model_config.ray_enc_type and model_config.ray_input_mode != "fixed_2d")
+        )
         if root and not calibration:
             default = pathlib.Path(root).expanduser() / "meta/calibration.npz"
-            if self.use_pi3x or default.is_file():
+            if needs_geometry or default.is_file():
                 calibration = str(default)
         repack: list[_transforms.DataTransformFn] = [openarm_policy.OpenArmV1Repack(self.wrist_camera_key)]
         if self.use_pi3x:
@@ -955,7 +960,9 @@ class LeRobotOpenArmV1DataConfig(DataConfigFactory):
                 )
             )
         transforms = _transforms.Group(
-            inputs=[openarm_policy.OpenArmV1Inputs(model_type=model_config.model_type)],
+            inputs=[
+                openarm_policy.OpenArmV1Inputs(model_type=model_config.model_type, require_geometry=needs_geometry)
+            ],
             outputs=[openarm_policy.OpenArmV1Outputs()],
         )
         if self.use_delta_joint_actions:
@@ -1281,8 +1288,11 @@ class TrainConfig:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
 
-def _openarm_v1(recipe: Literal["baseline", "g3vla", "noprope"], stage: int | None = None) -> TrainConfig:
-    distill = recipe != "baseline"
+def _openarm_v1(
+    recipe: Literal["baseline", "g3vla", "noprope", "spatial_forcing", "plucker_ray"], stage: int | None = None
+) -> TrainConfig:
+    fusion = recipe in ("g3vla", "noprope")
+    distill = fusion or recipe == "spatial_forcing"
     stage_one = stage == 1
     steps = 5_000 if stage_one else 30_000
     weights = os.getenv("OPENPI_PI05_BASE_DIR") or str(LOCAL_GEO_ROOT / "pi05_base")
@@ -1293,11 +1303,15 @@ def _openarm_v1(recipe: Literal["baseline", "g3vla", "noprope"], stage: int | No
         model = dataclasses.replace(
             model,
             pose_enc_type="prope" if recipe == "g3vla" else "null",
-            ray_enc_type=True,
+            ray_enc_type=fusion,
             ray_input_mode="camera",
             # Crop/rotation would misalign the pixel-wise teacher targets.
             disable_geometric_augs=True,
-            cross_view=cross_view_config.CrossViewFusionConfig(type="standard", aa_order="fg", prope_layer_idx=(0,)),
+            cross_view=(
+                cross_view_config.CrossViewFusionConfig(type="standard", aa_order="fg", prope_layer_idx=(0,))
+                if fusion
+                else cross_view_config.CrossViewFusionConfig(type="none")
+            ),
             aux_point_head=point_head_config.AuxPointHeadConfig(
                 enabled=True,
                 output_resolution=224,
@@ -1307,6 +1321,8 @@ def _openarm_v1(recipe: Literal["baseline", "g3vla", "noprope"], stage: int | No
             ),
             action_loss_weight=0.1 if stage_one else 1.0,
         )
+    elif recipe == "plucker_ray":
+        model = dataclasses.replace(model, ray_enc_type=True, ray_input_mode="plucker", disable_geometric_augs=True)
     return TrainConfig(
         name=f"pi05_openarm_v1_{recipe}" + (f"_stage{stage}" if stage else ""),
         model=model,
@@ -1327,6 +1343,8 @@ def _openarm_v1(recipe: Literal["baseline", "g3vla", "noprope"], stage: int | No
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     _openarm_v1("baseline"),
+    _openarm_v1("spatial_forcing"),
+    _openarm_v1("plucker_ray"),
     _openarm_v1("g3vla", 1),
     _openarm_v1("g3vla", 2),
     _openarm_v1("noprope", 1),

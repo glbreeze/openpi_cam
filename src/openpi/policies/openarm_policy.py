@@ -75,6 +75,7 @@ class OpenArmV1Inputs(transforms.DataTransformFn):
     """AgentView and physical right wrist occupy the first two model slots. K must match input RGB."""
 
     model_type: _model.ModelType = _model.ModelType.PI05
+    require_geometry: bool = False
 
     def __call__(self, data: dict) -> dict:
         base = _parse_image(data["observation/base_image"])
@@ -84,6 +85,10 @@ class OpenArmV1Inputs(transforms.DataTransformFn):
             "right_wrist_0_rgb": np.zeros_like(base),
         }
         inputs = _inputs(data, images, ("agent", "wrist"))
+        if self.require_geometry:
+            for key in ("agent_intrinsic", "agent_extrinsic", "wrist_intrinsic", "wrist_extrinsic"):
+                if key not in inputs:
+                    raise ValueError(f"OpenArm v1 geometry requires {key}")
         inputs["image_mask"]["right_wrist_0_rgb"] = np.False_
         return inputs
 

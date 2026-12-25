@@ -5,6 +5,7 @@ import importlib.util
 import json
 import pickle
 import random
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -236,7 +237,10 @@ def test_sampler_epoch():
     assert first.tolist() == list(sampler)[:2]
 
 
-@pytest.mark.parametrize("recipe", ["baseline", "g3vla_stage1", "g3vla_stage2", "noprope_stage1", "noprope_stage2"])
+@pytest.mark.parametrize(
+    "recipe",
+    ["baseline", "g3vla_stage1", "g3vla_stage2", "noprope_stage1", "noprope_stage2", "spatial_forcing", "plucker_ray"],
+)
 def test_recipes(recipe, tmp_path, monkeypatch):
     monkeypatch.setenv("OPENARM_TRAIN_AGENT_CAMERAS", "agent_5")
     monkeypatch.setenv("OPENARM_ASSETS_DIR", str(tmp_path))
@@ -263,6 +267,22 @@ def test_recipes(recipe, tmp_path, monkeypatch):
     assert train.model.action_loss_weight == (0.1 if first else 1.0)
     assert train.model.pose_enc_type == ("prope" if recipe.startswith("g3vla") else "null")
     head = train.model.aux_point_head
+    if recipe in ("spatial_forcing", "plucker_ray"):
+        reference = config.get_config("pi05_robotwin_cam_" + recipe)
+        baseline = config.get_config(PREFIX + "baseline")
+        assert train.model == dataclasses.replace(reference.model, discrete_state_input=True)
+        assert train.data == dataclasses.replace(baseline.data, use_pi3x=recipe == "spatial_forcing")
+        assert train.pytorch_weight_path == baseline.pytorch_weight_path
+        assert train.lr_schedule == baseline.lr_schedule == config.get_config(PREFIX + "g3vla_stage2").lr_schedule
+        assert train.model.disable_geometric_augs
+        assert train.model.cross_view.type == "none"
+        assert train.model.ray_enc_type == (recipe == "plucker_ray")
+        assert train.model.ray_input_mode == ("plucker" if recipe == "plucker_ray" else "camera")
+        assert head.enabled == train.data.use_pi3x
+        if head.enabled:
+            assert head.loss_weight == 0.05
+            assert (head.output_resolution, head.loss_type, head.legacy_conf_threshold) == (224, "legacy_conf_mse", 0.1)
+        return
     assert train.data.use_pi3x == head.enabled == train.model.ray_enc_type == (recipe != "baseline")
     if head.enabled:
         assert train.model.disable_geometric_augs
@@ -326,7 +346,7 @@ def test_teacher_cache(prepared, tmp_path, monkeypatch):
 class _SmallVision(gemma.PaliGemmaWithExpertModel):
     """Use the actual patched SigLIP, ray embedding and fusion without the billion-parameter language model."""
 
-    def __init__(self, tower):
+    def __init__(self, tower, cfg):
         nn.Module.__init__(self)
         self.paligemma = nn.Module()
         self.paligemma.model = nn.Module()
@@ -334,15 +354,19 @@ class _SmallVision(gemma.PaliGemmaWithExpertModel):
         self.paligemma.model.multi_modal_projector = nn.Identity()
         attention = SimpleNamespace(q_proj=nn.Linear(32, 32))
         self.paligemma.language_model = SimpleNamespace(
-            embed_tokens=nn.Embedding(2, 32), layers=[SimpleNamespace(self_attn=attention)]
+            embed_tokens=nn.Embedding(2, 32), layers=[SimpleNamespace(self_attn=attention)], config=SimpleNamespace()
         )
-        self.view_enc_type = False
-        self.pose_enc_type = "prope"
-        self.ray_enc_type = True
-        self.ray_input_mode = "camera"
-        self.ray_embed = gemma.PatchEmbed(in_chans=2, embed_dim=32)
+        self.gemma_expert = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace()))
+        self.view_enc_type = cfg.view_enc_type
+        self.pose_enc_type = cfg.pose_enc_type
+        self.ray_enc_type = cfg.ray_enc_type
+        self.ray_input_mode = cfg.ray_input_mode
+        if self.ray_enc_type:
+            self.ray_embed = gemma.PatchEmbed(in_chans=6 if self.ray_input_mode == "plucker" else 2, embed_dim=32)
+        self.cross_view_config = cfg.cross_view
+        if cfg.cross_view.type == "none":
+            return
         self.position_getter = gemma.PositionGetter()
-        self.cross_view_config = config.get_config(PREFIX + "g3vla_stage1").model.cross_view
         self.cross_view_fusion = gemma.CrossViewFusion(embed_dim=32, num_heads=2, prope_layer_idx=(0,))
         # Also exercise the softmax kernel which would produce NaNs on all-blocked rows.
         self.cross_view_fusion.frame_blocks[0].attn.fused_attn = False
@@ -351,10 +375,13 @@ class _SmallVision(gemma.PaliGemmaWithExpertModel):
         # Stand in for the language/action transformer while retaining the actual
         # PI0 forward, mask generation, auxiliary loss and checkpointed backward.
         prefix, suffix = inputs_embeds
-        return (None, suffix + prefix[:, :512].mean(dim=1, keepdim=True)), None
+        context = prefix[:, :512].mean(dim=1, keepdim=True) if prefix is not None else kwargs["past_key_values"]
+        if suffix is None:
+            return (prefix, None), context
+        return (None, suffix + context), None
 
 
-def test_flagship_two_view_gradients(monkeypatch):
+def _small_policy(monkeypatch, cfg):
     # Import the checked-in replacement in the Transformers package context without editing site-packages.
     path = PROJECT_ROOT / "src/openpi/models_pytorch/transformers_replace/models/siglip/modeling_siglip.py"
     spec = importlib.util.spec_from_file_location("transformers.models.siglip.openpi_siglip", path)
@@ -372,13 +399,28 @@ def test_flagship_two_view_gradients(monkeypatch):
             vision_use_head=False,
         )
     )
-    vision = _SmallVision(tower)
     policy = pi0_pytorch.PI0Pytorch.__new__(pi0_pytorch.PI0Pytorch)
     nn.Module.__init__(policy)
-    policy.pose_enc_type = "prope"
+    policy.config = cfg
+    policy.pose_enc_type = cfg.pose_enc_type
     policy.gradient_checkpointing_enabled = True
-    policy.paligemma_with_expert = vision
-    policy.aux_point_head = PointHead(in_dim=32, hidden_dim=32, num_heads=2, depth=1, output_resolution=224)
+    policy.paligemma_with_expert = _SmallVision(tower, cfg)
+    policy.aux_point_head = None
+    if cfg.aux_point_head.enabled:
+        policy.aux_point_head = PointHead(in_dim=32, hidden_dim=32, num_heads=2, depth=1, output_resolution=224)
+    policy.pi05 = cfg.pi05
+    policy.action_in_proj = nn.Linear(32, 32)
+    policy.action_out_proj = nn.Linear(32, 32)
+    policy.time_mlp_in = nn.Linear(32, 32)
+    policy.time_mlp_out = nn.Linear(32, 32)
+    return policy
+
+
+def test_flagship_two_view_gradients(monkeypatch):
+    policy = _small_policy(
+        monkeypatch, dataclasses.replace(config.get_config(PREFIX + "g3vla_stage1").model, action_horizon=2)
+    )
+    vision = policy.paligemma_with_expert
     images = torch.randn(1, 3, 3, 224, 224, requires_grad=True)
     masks = torch.tensor([[True, True, False]])
     obs = SimpleNamespace(
@@ -413,12 +455,6 @@ def test_flagship_two_view_gradients(monkeypatch):
         changed[:, 2] = torch.nan
         torch.testing.assert_close(run(changed, masks, poisoned)[3], fused)
 
-    policy.config = dataclasses.replace(config.get_config(PREFIX + "g3vla_stage1").model, action_horizon=2)
-    policy.pi05 = True
-    policy.action_in_proj = nn.Linear(32, 32)
-    policy.action_out_proj = nn.Linear(32, 32)
-    policy.time_mlp_in = nn.Linear(32, 32)
-    policy.time_mlp_out = nn.Linear(32, 32)
     confidence = torch.ones(1, 2, 224, 224, 1)
     target = torch.ones_like(confidence)
     confidence[:, :, :28] = -20
@@ -450,3 +486,95 @@ def test_flagship_two_view_gradients(monkeypatch):
         assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
     assert vision.ray_embed.proj.weight.grad.abs().sum() > 0
     assert vision.cross_view_fusion.pose_inject_blocks[0].attn.qkv.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("recipe", ["spatial_forcing", "plucker_ray"])
+def test_external_baseline_forward(prepared, recipe, tmp_path, monkeypatch):
+    root, base = prepared
+    train = config.get_config(PREFIX + recipe)
+    plucker = recipe == "plucker_ray"
+    # Start with the same RGB and global indices but no calibration archive.
+    shutil.copytree(root / "meta", tmp_path / "meta", ignore=shutil.ignore_patterns("calibration.npz"))
+    (tmp_path / "data").symlink_to(root / "data")
+    monkeypatch.setenv("OPENARM_DATASET_DIR", str(tmp_path))
+    monkeypatch.setenv("OPENARM_RGB_CACHE_DIR", str(base / "rgb_224"))
+    monkeypatch.setenv("OPENARM_TRAIN_AGENT_CAMERAS", "agent")
+    monkeypatch.setenv("OPENARM_ACTIVE_INDICES_PATH", str(root / "active_indices.json"))
+    monkeypatch.delenv("OPENARM_CALIBRATION_PATH", raising=False)
+    monkeypatch.delenv("OPENARM_PI3X_CACHE_DIR", raising=False)
+    archive = tmp_path / "meta/calibration.npz"
+    if not plucker:
+        monkeypatch.setenv("OPENARM_PI3X_CACHE_DIR", str(base / "pi3x_224"))
+    cfg = train.data.create(train.assets_dirs, train.model)
+    if plucker:
+        assert cfg.calibration_path == str(archive)
+        with pytest.raises(FileNotFoundError, match="calibration.npz"):
+            data_loader.create_torch_dataset(cfg, 50, train.model)
+        with np.load(root / "meta/calibration.npz") as source:
+            calibration = dict(source)
+        # A non-identity rotation distinguishes camera-to-base from its inverse.
+        calibration["T_wrist_right"][:, :3, :3] = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+        np.savez(archive, **calibration)
+    else:
+        assert cfg.calibration_path is None
+    dataset = data_loader.create_torch_dataset(cfg, 50, train.model)
+    full = data_loader.transform_dataset(dataset, cfg, skip_norm_stats=True)
+    loader = data_loader.TorchDataLoader(full, local_batch_size=1, num_batches=1, framework="pytorch")
+    obs, actions = next(iter(data_loader.DataLoaderImpl(cfg, loader)))
+    assert actions.shape == (1, 50, 32)
+    assert tuple(bool(obs.image_masks[key]) for key in model.IMAGE_KEYS) == (True, True, False)
+    assert obs.right_wrist_intrinsic is obs.right_wrist_extrinsic is None
+    assert obs.tokenized_prompt_mask.any()
+    if plucker:
+        assert obs.pi3x_target_xy is obs.pi3x_target_logz is obs.pi3x_target_conf is None
+        with np.load(archive) as cal:
+            for name, role, row in (("agent", "agent", 0), ("wrist", "wrist_right", 1)):
+                k = cal["K_" + role]
+                np.testing.assert_allclose(getattr(obs, name + "_intrinsic")[0], PIXEL @ (k[0] if k.ndim == 3 else k))
+                np.testing.assert_array_equal(getattr(obs, name + "_extrinsic")[0], cal["T_" + role][row])
+    else:
+        assert obs.agent_intrinsic is obs.wrist_intrinsic is obs.agent_extrinsic is obs.wrist_extrinsic is None
+        assert obs.pi3x_target_xy.shape == (1, 2, 224, 224, 2)
+        assert obs.pi3x_target_logz.shape == obs.pi3x_target_conf.shape == (1, 2, 224, 224, 1)
+
+    # Only the vocabulary and language/action transformer are mocked.
+    policy = _small_policy(monkeypatch, train.model)
+    obs = obs.replace(tokenized_prompt=obs.tokenized_prompt % 2)
+    vision = policy.paligemma_with_expert
+    rays = []
+    if plucker:
+        vision.ray_embed.register_forward_pre_hook(lambda _, args: rays.append(args[0].detach()))
+    loss = policy(obs, actions).mean()
+    assert torch.isfinite(loss)
+    loss.backward()
+    if plucker:
+        assert policy.last_loss_breakdown["aux_loss"] == 0
+        assert vision.ray_embed.proj.weight.grad.abs().sum() > 0
+        # OpenCV pixel centres, camera-to-base rotation, and moment o x d for each active slot.
+        for slot, name in enumerate(("agent", "wrist")):
+            k, t = getattr(obs, name + "_intrinsic")[0], getattr(obs, name + "_extrinsic")[0]
+            direction = t[:3, :3] @ torch.linalg.solve(k, torch.tensor([73.5, 84.5, 1.0]))
+            direction /= direction.norm()
+            expected = torch.cat((direction, torch.linalg.cross(t[:3, 3], direction)))
+            torch.testing.assert_close(rays[0][slot, :, 84, 73], expected)
+    else:
+        details = policy.last_loss_breakdown
+        assert details["aux_pi3x_frac"] == 1
+        assert details["aux_loss"] > 0
+        assert details["aux_loss"] == pytest.approx(0.05 * (details["aux_xy_loss"] + details["aux_z_loss"]))
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in policy.aux_point_head.parameters())
+
+    # No teacher or training repack during inference. Use identical noise to isolate pose effects.
+    policy.eval()
+    obs = obs.replace(pi3x_target_xy=None, pi3x_target_logz=None, pi3x_target_conf=None)
+    noise = torch.zeros_like(actions)
+    result = policy.sample_actions("cpu", obs, noise=noise, num_steps=1)
+    assert result.shape == actions.shape
+    assert torch.isfinite(result).all()
+    if plucker:
+        torch.testing.assert_close(rays[-1], rays[0])
+        for name in ("agent_extrinsic", "wrist_extrinsic"):
+            pose = getattr(obs, name).clone()
+            pose[:, 1, 3] += 0.3
+            moved = policy.sample_actions("cpu", obs.replace(**{name: pose}), noise=noise, num_steps=1)
+            assert not torch.allclose(moved, result)

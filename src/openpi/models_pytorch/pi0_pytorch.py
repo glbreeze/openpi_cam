@@ -524,7 +524,8 @@ class PI0Pytorch(nn.Module):
         right_wrist_intrinsic = getattr(obs, "right_wrist_intrinsic", None)
 
         cam_pos = None
-        if self.pose_enc_type != "null":
+        # Plücker moments need camera-to-world poses even without a separate pose encoder.
+        if self.pose_enc_type != "null" or (self.config.ray_enc_type and self.config.ray_input_mode == "plucker"):
             cam_pos = {
                 "base": obs.agent_extrinsic,
                 "left_wrist": obs.wrist_extrinsic,

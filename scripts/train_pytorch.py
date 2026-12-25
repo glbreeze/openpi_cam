@@ -407,14 +407,30 @@ def prune_checkpoints(checkpoint_dir, latest_step, keep_period):
         keep_steps.update(step for step in checkpoint_steps if step % keep_period == 0)
 
     removed_steps = []
+    trimmed_steps = []
     for step in checkpoint_steps:
         if step in keep_steps:
+            if step != latest_step:
+                # Archived milestones only need EMA model.safetensors + assets for eval;
+                # latest_step holds full resume state (optimizer.pt + training_model.safetensors).
+                step_dir = checkpoint_dir / f"{step}"
+                trimmed = False
+                for fname in ("optimizer.pt", "training_model.safetensors"):
+                    fpath = step_dir / fname
+                    if fpath.exists():
+                        fpath.unlink()
+                        trimmed = True
+                if trimmed:
+                    trimmed_steps.append(step)
             continue
         shutil.rmtree(checkpoint_dir / f"{step}")
         removed_steps.append(step)
 
-    if removed_steps:
-        logging.info(f"Pruned rolling checkpoints: removed={removed_steps}, latest={latest_step}, keep={sorted(keep_steps)}")
+    if removed_steps or trimmed_steps:
+        logging.info(
+            f"Pruned rolling checkpoints: removed={removed_steps}, trimmed_eval_only={trimmed_steps}, "
+            f"latest={latest_step}, keep={sorted(keep_steps)}"
+        )
 
 
 def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, ema=None):
