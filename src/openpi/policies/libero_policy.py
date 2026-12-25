@@ -1,7 +1,12 @@
 import dataclasses
+import functools
 import hashlib
 import logging
+import math
+import os
 import pathlib
+import struct
+import zipfile
 
 import einops
 import numpy as np
@@ -220,6 +225,85 @@ class Pi3xLiberoTargetLoader(transforms.DataTransformFn):
         return data
 
 
+_POINT_KEYS = ("xy", "log_z", "conf")
+
+
+@functools.lru_cache(maxsize=2048)
+def _point_layout(path: pathlib.Path, _inode: int, _size: int, _mtime_ns: int):
+    """Cache only offsets and array descriptors. Reparse replaced episode files."""
+    layout = []
+    with path.open("rb", buffering=0) as stream, zipfile.ZipFile(stream) as archive:
+        for key in _POINT_KEYS:
+            info = archive.getinfo(f"{key}.npy")
+            if info.compress_type != zipfile.ZIP_STORED or info.flag_bits & 1:
+                return None
+            # np.savez can write a ZIP64 extra field only in the local header.
+            stream.seek(info.header_offset)
+            signature, flags, method, name_len, extra_len = struct.unpack("<4s2xHH16xHH", stream.read(30))
+            if signature != b"PK\x03\x04" or flags != info.flag_bits or method != info.compress_type:
+                return None
+            if stream.read(name_len) != info.filename.encode("ascii"):
+                return None
+            start = stream.seek(extra_len, 1)
+            version = np.lib.format.read_magic(stream)
+            if version == (1, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
+            elif version == (2, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
+            else:
+                return None
+            if fortran or not shape or dtype.hasobject or not dtype.itemsize or min(shape) < 0:
+                return None
+            offset = stream.tell()
+            if offset + math.prod(shape) * dtype.itemsize != start + info.file_size:
+                return None
+            layout.append((offset, shape, dtype, fortran))
+    return tuple(layout)
+
+
+def _read_exact(stream, nbytes: int) -> bytes:
+    """Read exactly nbytes from a raw stream, tolerating short POSIX/NFS reads."""
+    chunk = stream.read(nbytes)
+    if len(chunk) == nbytes:
+        return chunk
+    parts = [chunk]
+    remaining = nbytes - len(chunk)
+    while remaining > 0:
+        more = stream.read(remaining)
+        if not more:
+            raise EOFError(f"Short read in point target ({nbytes - remaining}/{nbytes} bytes)")
+        parts.append(more)
+        remaining -= len(more)
+    return b"".join(parts)
+
+
+def _read_point_frame(path: pathlib.Path, frame_index: int) -> tuple[np.ndarray, ...]:
+    # mmap_mode does not apply to NPZ members. Use unbuffered reads to avoid
+    # pulling adjacent frames into each worker for these random accesses.
+    try:
+        with path.open("rb", buffering=0) as stream:
+            stat = os.fstat(stream.fileno())
+            layout = _point_layout(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            if layout is not None:
+                result = []
+                for offset, shape, dtype, _ in layout:
+                    index = frame_index if frame_index >= 0 else frame_index + shape[0]
+                    if not 0 <= index < shape[0]:
+                        raise IndexError(f"index {frame_index} is out of bounds for axis 0 with size {shape[0]}")
+                    row_bytes = math.prod(shape[1:]) * dtype.itemsize
+                    stream.seek(offset + index * row_bytes)
+                    data = _read_exact(stream, row_bytes)
+                    result.append(np.frombuffer(data, dtype=dtype).reshape(shape[1:]).astype(np.float32, copy=False))
+                return tuple(result)
+    except IndexError:
+        raise
+    except Exception:
+        logger.debug("Cannot read point targets directly from %s, retrying with NumPy", path, exc_info=True)
+
+    with np.load(path) as archive:
+        return tuple(np.array(archive[key][frame_index], dtype=np.float32, copy=True) for key in _POINT_KEYS)
+
+
 def _load_point_target_views(
     root: str,
     episode_index: int,
@@ -231,10 +315,10 @@ def _load_point_target_views(
     xy_views, logz_views, conf_views = [], [], []
     for _, subdir in cam_to_npz_subdir:
         npz_path = root_path / subdir / f"episode_{episode_index:06d}.npz"
-        with np.load(npz_path, mmap_mode="r") as f:
-            xy_views.append(np.asarray(f["xy"][frame_index], dtype=np.float32))
-            logz_views.append(np.asarray(f["log_z"][frame_index], dtype=np.float32))
-            conf_views.append(np.asarray(f["conf"][frame_index], dtype=np.float32))
+        xy, logz, conf = _read_point_frame(npz_path, frame_index)
+        xy_views.append(xy)
+        logz_views.append(logz)
+        conf_views.append(conf)
 
     return (
         np.stack(xy_views, axis=0),  # (V, H, W, 2)
